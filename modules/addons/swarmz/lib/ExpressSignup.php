@@ -655,15 +655,8 @@ class ExpressSignup
      */
     private static function log(string $action, array $request, array $response): void
     {
-        if (!function_exists('logModuleCall')) {
-            return;
-        }
         unset($request['password'], $request['password2']);
-        try {
-            logModuleCall('swarmz', $action, $request, $response, $response, ['sk_live_', 'sk_test_', 'Bearer ']);
-        } catch (\Throwable $e) {
-            // Logging must never break signup.
-        }
+        \WHMCS\Module\Server\Swarmz\Helpers::moduleLog($action, $request, $response);
     }
 
     /**

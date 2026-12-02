@@ -82,22 +82,16 @@ try {
     $fail(503, 'Upgrades are not available right now. Please contact support.');
 }
 
-$maskVars = ['sk_live_', 'sk_test_', 'Bearer ', $api->maskedKey()];
-
 // 1) Exchange the intent for the service reference.
 try {
     $result = $api->verifyUpgradeIntent($intent);
 } catch (\Throwable $e) {
-    if (function_exists('logModuleCall')) {
-        logModuleCall('swarmz', 'UpgradeIntent', ['intent' => '[redacted]'], $e->getMessage(), $e->getMessage(), $maskVars);
-    }
+    \WHMCS\Module\Server\Swarmz\Helpers::moduleLog('UpgradeIntent', ['intent' => '[redacted]'], $e->getMessage());
     $fail(502, 'We could not verify this upgrade link. Please try again from your editor.');
 }
 $body = isset($result['body']) && is_array($result['body']) ? $result['body'] : [];
 $statusCode = (int) ($result['statusCode'] ?? 0);
-if (function_exists('logModuleCall')) {
-    logModuleCall('swarmz', 'UpgradeIntent', ['intent' => '[redacted]'], $body, $body, $maskVars);
-}
+\WHMCS\Module\Server\Swarmz\Helpers::moduleLog('UpgradeIntent', ['intent' => '[redacted]'], $body);
 $externalRef = isset($body['external_ref']) ? (string) $body['external_ref'] : '';
 if ($statusCode < 200 || $statusCode >= 300 || !preg_match('/^whmcs:(\d+)$/', $externalRef, $m)) {
     // Expired, replayed, or not ours.
@@ -152,16 +146,14 @@ try {
         'destination'       => 'sso:custom_redirect',
         'sso_redirect_path' => $upgradePath,
     ]);
-    if (function_exists('logModuleCall')) {
-        $logged = $sso;
-        if (isset($logged['access_token'])) {
-            $logged['access_token'] = '[redacted]';
-        }
-        if (isset($logged['redirect_url'])) {
-            $logged['redirect_url'] = '[redacted]';
-        }
-        logModuleCall('swarmz', 'UpgradeSso', ['client_id' => $clientId, 'service_id' => $serviceId, 'path' => $upgradePath], $logged, $logged, $maskVars);
+    $logged = $sso;
+    if (isset($logged['access_token'])) {
+        $logged['access_token'] = '[redacted]';
     }
+    if (isset($logged['redirect_url'])) {
+        $logged['redirect_url'] = '[redacted]';
+    }
+    \WHMCS\Module\Server\Swarmz\Helpers::moduleLog('UpgradeSso', ['client_id' => $clientId, 'service_id' => $serviceId, 'path' => $upgradePath], $logged);
     if (isset($sso['result']) && $sso['result'] === 'success' && !empty($sso['redirect_url'])) {
         $redirect = (string) $sso['redirect_url'];
     }
