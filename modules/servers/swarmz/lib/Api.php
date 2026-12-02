@@ -87,9 +87,14 @@ class Api
     /** @var array|null Per-instance cache of platform-plans credit_packs. */
     private $creditPacksCache = null;
 
+    /** @var string[] Every secret this process has handled (API keys, cron secret); redaction only. */
+    private static $secrets = [];
+
     /**
      * @param string $apiKey  e.g. "sk_live_abc123..."
      * @param string $baseUrl e.g. "https://api.swarmz.net" (no trailing /)
+     * @throws SwarmzConfigException When the key is blank or the base URL is not https
+     *                               (the bearer key rides on every request).
      */
     public function __construct(string $apiKey, string $baseUrl = self::DEFAULT_BASE_URL)
     {
@@ -99,8 +104,57 @@ class Api
                 'Swarmz API key is missing. Set the sk_live_… key in the WHMCS server Password field.'
             );
         }
+        $baseUrl = rtrim($baseUrl ?: self::DEFAULT_BASE_URL, '/');
+        if (!self::isSecureBaseUrl($baseUrl)) {
+            throw new SwarmzConfigException(
+                'The Swarmz API base URL must start with https:// — the API key is sent with every request '
+                . 'and must never travel in clear text. Check the server Hostname (and its Secure checkbox) '
+                . 'or the console\'s API Base URL setting.'
+            );
+        }
+        self::registerSecret($apiKey);
         $this->apiKey = $apiKey;
-        $this->baseUrl = rtrim($baseUrl ?: self::DEFAULT_BASE_URL, '/');
+        $this->baseUrl = $baseUrl;
+    }
+
+    /** True for an https URL, or http only when it points at this machine (local development). */
+    public static function isSecureBaseUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+        $host = is_array($parts) ? strtolower((string) ($parts['host'] ?? '')) : '';
+        if ($host === '') {
+            return false;
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        return $scheme === 'https'
+            || ($scheme === 'http' && in_array($host, ['localhost', '127.0.0.1', '[::1]'], true));
+    }
+
+    /**
+     * Remember a secret so redactions() masks it in the Module Log. Called for
+     * every API key an Api is built with, and for the cron secret.
+     */
+    public static function registerSecret(string $secret): void
+    {
+        $secret = trim($secret);
+        if ($secret !== '' && !in_array($secret, self::$secrets, true)) {
+            self::$secrets[] = $secret;
+        }
+    }
+
+    /**
+     * Strings WHMCS's logModuleCall must mask in a logged request/response:
+     * the full value of every secret handled in this process (listed FIRST, so
+     * a whole key is replaced as one unit before its prefix is), then the key
+     * prefixes and the bearer scheme. logModuleCall does a plain substring
+     * replace, so masking only the "sk_live_" prefix would leave the secret
+     * itself readable in tblmodulelog.
+     *
+     * @return string[]
+     */
+    public static function redactions(): array
+    {
+        return array_merge(self::$secrets, ['sk_live_', 'sk_test_', 'Bearer ']);
     }
 
     /**

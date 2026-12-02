@@ -808,17 +808,10 @@ class ExistingCustomer
         }
     }
 
-    /** Module-log wrapper (key-redacting, never throws). */
+    /** Module-log wrapper (masks every API key handled in this request, never throws). */
     private static function log(string $action, array $request, array $response): void
     {
-        if (!function_exists('logModuleCall')) {
-            return;
-        }
-        try {
-            logModuleCall('swarmz', $action, $request, $response, $response, ['sk_live_', 'sk_test_', 'Bearer ']);
-        } catch (\Throwable $e) {
-            // Logging must never break a page.
-        }
+        \WHMCS\Module\Server\Swarmz\Helpers::moduleLog($action, $request, $response);
     }
 
     /**
@@ -845,21 +838,21 @@ class ExistingCustomer
                     }
                     $result = $api->postPlatform('platform-sso', \WHMCS\Module\Server\Swarmz\Api::withPortal($body));
                     $resp = isset($result['body']) && is_array($result['body']) ? $result['body'] : [];
-                    self::logApi('ExistingCustomer.SSO', $body, $resp, $api->maskedKey());
+                    self::log('ExistingCustomer.SSO', $body, $resp);
                     $redirect = $resp['redirectTo'] ?? null;
                     if (is_string($redirect) && $redirect !== '') {
                         return ['ok' => true, 'redirect' => $redirect];
                     }
                     return ['ok' => false, 'status' => 0, 'error' => 'no_redirect'];
                 } catch (\WHMCS\Module\Server\Swarmz\SwarmzApiException $e) {
-                    self::logApi('ExistingCustomer.SSO.Error', ['serviceid' => $serviceId], [
+                    self::log('ExistingCustomer.SSO.Error', ['serviceid' => $serviceId], [
                         'error' => $e->getMessage(), 'status' => $e->getStatusCode(),
-                    ], $api ? $api->maskedKey() : '');
+                    ]);
                     return ['ok' => false, 'status' => $e->getStatusCode(), 'error' => $e->getErrorCode()];
                 } catch (\Throwable $e) {
-                    self::logApi('ExistingCustomer.SSO.Error', ['serviceid' => $serviceId], [
+                    self::log('ExistingCustomer.SSO.Error', ['serviceid' => $serviceId], [
                         'error' => $e->getMessage(),
-                    ], $api ? $api->maskedKey() : '');
+                    ]);
                     return ['ok' => false, 'status' => 0, 'error' => $e->getMessage()];
                 }
             },
@@ -878,29 +871,12 @@ class ExistingCustomer
                     $resp = isset($result['body']) && is_array($result['body']) ? $result['body'] : [];
                     return self::creditsAvailableFromUsage($resp);
                 } catch (\Throwable $e) {
-                    self::logApi('ExistingCustomer.Usage.Error', ['serviceid' => $serviceId], [
+                    self::log('ExistingCustomer.Usage.Error', ['serviceid' => $serviceId], [
                         'error' => $e->getMessage(),
-                    ], $api ? $api->maskedKey() : '');
+                    ]);
                     return null;
                 }
             },
         ];
-    }
-
-    /** Module-log wrapper for platform calls — redacts the masked key too. */
-    private static function logApi(string $action, array $request, array $response, string $maskedKey): void
-    {
-        if (!function_exists('logModuleCall')) {
-            return;
-        }
-        $replace = ['sk_live_', 'sk_test_', 'Bearer '];
-        if ($maskedKey !== '') {
-            $replace[] = $maskedKey;
-        }
-        try {
-            logModuleCall('swarmz', $action, $request, $response, $response, $replace);
-        } catch (\Throwable $e) {
-            // never break a page over logging
-        }
     }
 }

@@ -1776,9 +1776,7 @@ class Console
             $result = $api->postPlatform('platform-sso', \WHMCS\Module\Server\Swarmz\Api::withPortal($body));
             $redirect = isset($result['body']['redirectTo']) ? (string) $result['body']['redirectTo'] : '';
 
-            if (function_exists('logModuleCall')) {
-                logModuleCall('swarmz', 'AdminSSO', $body, $result['body'], $result['body'], ['sk_live_', 'sk_test_', 'Bearer ', $api->maskedKey()]);
-            }
+            \WHMCS\Module\Server\Swarmz\Helpers::moduleLog('AdminSSO', $body, $result['body']);
 
             if ($redirect !== '' && preg_match('#^https://#i', $redirect)) {
                 header('Location: ' . $redirect);

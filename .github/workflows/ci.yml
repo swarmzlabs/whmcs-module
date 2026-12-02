@@ -29,6 +29,7 @@ jobs:
       - name: Run offline tests
         run: |
           php test/lang-parity.php
+          php test/log-redaction.php
           php test/client-dir.php
           php test/console-token.php
           php test/express-harness.php
