@@ -138,13 +138,16 @@ class Helpers
             return $addonBase !== '' ? rtrim($addonBase, '/') : self::DEFAULT_API_BASE_URL;
         }
 
-        // Accept full URLs OR bare hostnames. Default scheme is https unless serversecure says otherwise.
+        // Accept full URLs OR bare hostnames. A bare hostname is always https:
+        // the bearer key rides on every request, so the server's "Secure"
+        // checkbox may only downgrade to http for a local development host
+        // (Api refuses any other http base URL).
         if (stripos($host, 'http://') === 0 || stripos($host, 'https://') === 0) {
             return rtrim($host, '/');
         }
 
         $secure = isset($params['serversecure']) ? (bool) $params['serversecure'] : true;
-        $scheme = $secure ? 'https://' : 'http://';
+        $scheme = ($secure || !Api::isSecureBaseUrl('http://' . $host)) ? 'https://' : 'http://';
         return $scheme . $host;
     }
 
@@ -1658,7 +1661,7 @@ class Helpers
                 $body['pack_code'] = $packCode;
             }
             $result = $api->postPlatform('platform-topup', $body);
-            self::creditPackLog('CreditPack.Granted', $body + ['serviceid' => $serviceId], $result['body'] ?? [], $api->maskedKey());
+            self::creditPackLog('CreditPack.Granted', $body + ['serviceid' => $serviceId], $result['body'] ?? []);
         } catch (SwarmzApiException $e) {
             // 409 suspended / 410 terminated / 5xx — log and move on; the daily
             // sweep retries idempotently while the invoice stays recent.
@@ -1672,21 +1675,55 @@ class Helpers
         }
     }
 
-    /** Module-log wrapper for pack grants (mirrors _swarmz_hookLog redaction). */
-    private static function creditPackLog(string $action, $request, $response, string $maskedKey = ''): void
+    /** Module-log wrapper for pack grants. */
+    private static function creditPackLog(string $action, $request, $response): void
+    {
+        self::moduleLog($action, $request, $response);
+    }
+
+    /**
+     * The one Module Log writer every module file goes through: masks every
+     * API key handled in this process (Api::redactions()) before WHMCS stores
+     * the request/response in tblmodulelog. Never throws — logging must not
+     * break a hook, cron pass or page.
+     *
+     * @param string $action
+     * @param mixed  $request
+     * @param mixed  $response
+     */
+    public static function moduleLog(string $action, $request, $response): void
     {
         if (!function_exists('logModuleCall')) {
-            return;
-        }
-        $replaceVars = ['sk_live_', 'sk_test_', 'Bearer '];
-        if ($maskedKey !== '') {
-            $replaceVars[] = $maskedKey;
+            return; // Loaded outside WHMCS (CLI tests).
         }
         try {
-            logModuleCall('swarmz', $action, $request, $response, $response, $replaceVars);
+            logModuleCall('swarmz', $action, $request, $response, $response, Api::redactions());
         } catch (\Throwable $e) {
-            // Logging must never break a grant.
+            // never break the caller over logging
         }
+    }
+
+    /**
+     * The part of a WHMCS $params bag that is safe and useful in the Module
+     * Log. The bag itself carries `serverpassword` (the API key), the service
+     * password, the client's contact details and the whole service model, so it
+     * is never logged as-is.
+     *
+     * @param array $params
+     * @return array
+     */
+    public static function paramsForLog(array $params): array
+    {
+        $out = [];
+        foreach (['action', 'serviceid', 'userid', 'pid', 'serverid', 'serverhostname', 'domain', 'status', 'moduletype'] as $k) {
+            if (isset($params[$k]) && is_scalar($params[$k])) {
+                $out[$k] = $params[$k];
+            }
+        }
+        if (isset($params['configoptions']) && is_array($params['configoptions'])) {
+            $out['configoptions'] = array_filter($params['configoptions'], 'is_scalar');
+        }
+        return $out;
     }
 
 }

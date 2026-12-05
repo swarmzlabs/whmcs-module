@@ -5,6 +5,22 @@ All notable changes to this WHMCS module are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+- **The API key can no longer be read from the Module Log.** WHMCS masks a
+  logged value by plain substring replace, and the module's mask list held only
+  the `sk_live_` prefix, so a failed `CreateAccount`, `ChangePackage`, suspend,
+  unsuspend, terminate, usage or SSO call with Module Logging enabled wrote the
+  rest of the key to the log — together with the service password and the
+  client's contact details, because the whole WHMCS parameter bag was logged.
+  Every log line now masks the full key (and the meter cron secret), and error
+  entries carry only the service, product and server ids.
+- **The key is only sent over https.** A base URL (server Hostname or the
+  console's API Base URL) that is not https is refused with a clear message
+  instead of sending the key in clear text; the server's Secure checkbox no
+  longer downgrades a hostname to http (a local development host excepted).
+
 ## [1.27.0] - 2026-11-06
 
 ### Changed
