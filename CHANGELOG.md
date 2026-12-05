@@ -5,6 +5,16 @@ All notable changes to this WHMCS module are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **One Module Log writer.** Every log line goes through a single writer that
+  masks the API key in full (and the meter cron secret); error entries carry
+  the service, product and server ids.
+- **Base URLs are https.** A base URL (server Hostname or the console's API
+  Base URL) that is not https is refused with a clear message; a bare server
+  hostname is always https (a local development host excepted).
+
 ## [1.27.0] - 2026-11-06
 
 ### Changed

@@ -285,9 +285,7 @@ function swarmz_CreateAccount(array $params)
         _swarmz_logModuleCall(
             'CreateAccount',
             $body,
-            $result['body'],
-            $api->maskedKey()
-        );
+            $result['body']);
 
         $resp = $result['body'];
         $tenantId = isset($resp['tenant_id']) ? (string) $resp['tenant_id'] : '';
@@ -320,7 +318,7 @@ function swarmz_CreateAccount(array $params)
 
         return 'success';
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('CreateAccount.Error', $params, ['error' => $e->getMessage()], $api ? $api->maskedKey() : '');
+        _swarmz_logModuleCall('CreateAccount.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
         return Helpers::formatError($e, $api ? $api->maskedKey() : null);
     }
 }
@@ -395,7 +393,7 @@ function swarmz_ChangePackage(array $params)
         }
 
         $result = $api->postPlatform('platform-plan', $body);
-        _swarmz_logModuleCall('ChangePackage', $body, $result['body'], $api->maskedKey());
+        _swarmz_logModuleCall('ChangePackage', $body, $result['body']);
 
         // NO plan-refresh here (v1.6.0). WHMCS runs ChangePackage when the
         // PRORATED upgrade invoice is paid — mid-cycle, NOT at a billing
@@ -412,7 +410,7 @@ function swarmz_ChangePackage(array $params)
 
         return 'success';
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('ChangePackage.Error', $params, ['error' => $e->getMessage()], $api ? $api->maskedKey() : '');
+        _swarmz_logModuleCall('ChangePackage.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
         return Helpers::formatError($e, $api ? $api->maskedKey() : null);
     }
 }
@@ -735,7 +733,7 @@ function swarmz_UsageUpdate(array $params)
         $result = $api->postPlatform('platform-usage', $body);
         $resp = $result['body'];
 
-        _swarmz_logModuleCall('UsageUpdate', $body, $resp, $api->maskedKey());
+        _swarmz_logModuleCall('UsageUpdate', $body, $resp);
 
         $usage = isset($resp['usage']) && is_array($resp['usage']) ? $resp['usage'] : [];
         $period = isset($usage['period']) && is_array($usage['period']) ? $usage['period'] : [];
@@ -774,9 +772,7 @@ function swarmz_UsageUpdate(array $params)
         _swarmz_logModuleCall(
             $isSoft ? 'UsageUpdate.SoftUnavailable' : 'UsageUpdate.Error',
             $params,
-            ['error' => $e->getMessage(), 'status' => $e->getStatusCode()],
-            $api ? $api->maskedKey() : ''
-        );
+            ['error' => $e->getMessage(), 'status' => $e->getStatusCode()]);
         // On a soft/hard failure, fall back to the daily-cron usage cache (if
         // present) so the client area still shows recent spend numbers rather
         // than zeros. Plan caps are unknown on this path (no live balances).
@@ -790,7 +786,7 @@ function swarmz_UsageUpdate(array $params)
             Helpers::formatError($e, $api ? $api->maskedKey() : null)
         );
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('UsageUpdate.Error', $params, ['error' => $e->getMessage()], $api ? $api->maskedKey() : '');
+        _swarmz_logModuleCall('UsageUpdate.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
         return _swarmz_usageFromCacheOrZero(
             $serviceId,
             $emptyCredits,
@@ -1430,9 +1426,7 @@ function swarmz_TestConnection(array $params)
             _swarmz_logModuleCall(
                 'TestConnection',
                 ['baseUrl' => $api->getBaseUrl()],
-                $result['body'],
-                $api->maskedKey()
-            );
+                $result['body']);
             return ['success' => true];
         } catch (SwarmzApiException $e) {
             $status = $e->getStatusCode();
@@ -1442,9 +1436,7 @@ function swarmz_TestConnection(array $params)
                 _swarmz_logModuleCall(
                     'TestConnection',
                     ['baseUrl' => $api->getBaseUrl()],
-                    ['note' => sprintf('Expected %d %s — key is valid.', $status, $code)],
-                    $api->maskedKey()
-                );
+                    ['note' => sprintf('Expected %d %s — key is valid.', $status, $code)]);
                 return ['success' => true];
             }
             // 401 / 403 / 5xx → propagate as failure.
@@ -1454,9 +1446,7 @@ function swarmz_TestConnection(array $params)
         _swarmz_logModuleCall(
             'TestConnection.Error',
             ['baseUrl' => $api ? $api->getBaseUrl() : null],
-            ['error' => $e->getMessage()],
-            $api ? $api->maskedKey() : ''
-        );
+            ['error' => $e->getMessage()]);
         return [
             'success' => false,
             'error'   => Helpers::formatError($e, $api ? $api->maskedKey() : null),
@@ -1492,7 +1482,7 @@ function _swarmz_simpleLifecycle(string $hookName, string $endpoint, array $para
         }
 
         $result = $api->postPlatform($endpoint, $body);
-        _swarmz_logModuleCall($hookName, $body, $result['body'], $api->maskedKey());
+        _swarmz_logModuleCall($hookName, $body, $result['body']);
 
         return 'success';
     } catch (SwarmzApiException $e) {
@@ -1500,10 +1490,10 @@ function _swarmz_simpleLifecycle(string $hookName, string $endpoint, array $para
         // for a missing/already-gone tenant, never 404. (An earlier 404-is-benign
         // guard here was dead code and was removed in v1.7.0.) A 410 on
         // suspend/unsuspend (terminated workspace) still surfaces as a normal error.
-        _swarmz_logModuleCall($hookName . '.Error', $params, ['error' => $e->getMessage(), 'status' => $e->getStatusCode()], $api->maskedKey());
+        _swarmz_logModuleCall($hookName . '.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage(), 'status' => $e->getStatusCode()]);
         return Helpers::formatError($e, $api->maskedKey());
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall($hookName . '.Error', $params, ['error' => $e->getMessage()], $api ? $api->maskedKey() : '');
+        _swarmz_logModuleCall($hookName . '.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
         return Helpers::formatError($e, $api ? $api->maskedKey() : null);
     }
 }
@@ -1566,7 +1556,7 @@ function _swarmz_doSso(array $params): array
         $result = $api->postPlatform('platform-sso', Api::withPortal($body));
         $resp = $result['body'];
 
-        _swarmz_logModuleCall('SSO', $body, $resp, $api->maskedKey());
+        _swarmz_logModuleCall('SSO', $body, $resp);
 
         if (!empty($resp['redirectTo'])) {
             return [
@@ -1579,13 +1569,13 @@ function _swarmz_doSso(array $params): array
             'errorMsg' => 'Swarmz: SSO endpoint did not return a redirectTo URL.',
         ];
     } catch (SwarmzApiException $e) {
-        _swarmz_logModuleCall('SSO.Error', $params, ['error' => $e->getMessage(), 'status' => $e->getStatusCode()], $api ? $api->maskedKey() : '');
+        _swarmz_logModuleCall('SSO.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage(), 'status' => $e->getStatusCode()]);
         return [
             'success'  => false,
             'errorMsg' => _swarmz_ssoFriendlyError($e),
         ];
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('SSO.Error', $params, ['error' => $e->getMessage()], $api ? $api->maskedKey() : '');
+        _swarmz_logModuleCall('SSO.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
         return [
             'success'  => false,
             'errorMsg' => Helpers::formatError($e, $api ? $api->maskedKey() : null),
@@ -1629,35 +1619,16 @@ function _swarmz_ssoFriendlyError(SwarmzApiException $e): string
 }
 
 /**
- * Wrapper around WHMCS's logModuleCall that redacts the bearer key.
+ * Module Log writer for the provisioning module: every API key handled in
+ * this request is masked (Helpers::moduleLog). Callers log request bodies or
+ * Helpers::paramsForLog($params) — never the raw WHMCS $params bag, which
+ * carries the key in `serverpassword`.
  *
  * @param string $action
  * @param mixed  $request
  * @param mixed  $response
- * @param string $maskedKey If non-empty, replaced wherever it appears in the log strings.
  */
-function _swarmz_logModuleCall(string $action, $request, $response, string $maskedKey = ''): void
+function _swarmz_logModuleCall(string $action, $request, $response): void
 {
-    if (!function_exists('logModuleCall')) {
-        return; // Module loaded outside WHMCS context (e.g. CLI tests).
-    }
-
-    // Any string we KNOW could contain a key — there shouldn't be any, but be paranoid.
-    $replaceVars = ['sk_live_', 'sk_test_', 'Bearer '];
-    if ($maskedKey !== '') {
-        $replaceVars[] = $maskedKey;
-    }
-
-    try {
-        logModuleCall(
-            'swarmz',
-            $action,
-            $request,
-            $response,
-            $response,
-            $replaceVars
-        );
-    } catch (\Throwable $e) {
-        // Logging must never break the module.
-    }
+    Helpers::moduleLog($action, $request, $response);
 }

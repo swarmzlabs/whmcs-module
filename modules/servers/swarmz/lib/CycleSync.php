@@ -307,9 +307,7 @@ class CycleSync
                 self::log(
                     'DailyCronJob.RenewalRecovered',
                     ['serviceid' => $serviceId, 'tenant_id' => $c['tenant'], 'cycle_anchor' => $c['anchor']],
-                    is_array($r['result'] ?? null) ? $r['result'] : [],
-                    $api->maskedKey()
-                );
+                    is_array($r['result'] ?? null) ? $r['result'] : []);
             }
         }
 
@@ -318,19 +316,8 @@ class CycleSync
     }
 
     /** Module-log wrapper (mirrors _swarmz_hookLog redaction). */
-    private static function log(string $action, $request, $response, string $maskedKey = ''): void
+    private static function log(string $action, $request, $response): void
     {
-        if (!function_exists('logModuleCall')) {
-            return;
-        }
-        $replaceVars = ['sk_live_', 'sk_test_', 'Bearer '];
-        if ($maskedKey !== '') {
-            $replaceVars[] = $maskedKey;
-        }
-        try {
-            logModuleCall('swarmz', $action, $request, $response, $response, $replaceVars);
-        } catch (\Throwable $e) {
-            // Logging must never break the cron.
-        }
+        Helpers::moduleLog($action, $request, $response);
     }
 }

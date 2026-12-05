@@ -205,10 +205,10 @@ function _swarmz_cron_reconcile(): void
                 'cloud'   => (float) ($w['cloud_usd'] ?? 0),
             ];
         }
-        _swarmz_hookLog('DailyCronJob.UsageRefreshed', ['period' => 'current_month'], ['workspaces' => count($usageMap)], $api->maskedKey());
+        _swarmz_hookLog('DailyCronJob.UsageRefreshed', ['period' => 'current_month'], ['workspaces' => count($usageMap)]);
     } catch (\Throwable $e) {
         // Usage refresh is best-effort; carry on to status reconcile.
-        _swarmz_hookLog('DailyCronJob.UsageRefresh.Failed', [], ['error' => $e->getMessage()], $api->maskedKey());
+        _swarmz_hookLog('DailyCronJob.UsageRefresh.Failed', [], ['error' => $e->getMessage()]);
     }
 
     // Cache the usage numbers onto each service so the client area is instant.
@@ -252,7 +252,7 @@ function _swarmz_cron_reconcile(): void
     try {
         $packsChanged = Helpers::refreshPackCatalogCache($api);
         if ($packsChanged > 0) {
-            _swarmz_hookLog('DailyCronJob.PackCatalogRefreshed', [], ['mappings_updated' => $packsChanged], $api->maskedKey());
+            _swarmz_hookLog('DailyCronJob.PackCatalogRefreshed', [], ['mappings_updated' => $packsChanged]);
         }
     } catch (\Throwable $e) {
         // Best-effort; retried tomorrow.
@@ -363,9 +363,7 @@ function _swarmz_cron_reconcileStatuses(Api $api, array $services): void
                 _swarmz_hookLog(
                     'DailyCronJob.Reconcile.Terminated',
                     ['serviceid' => $serviceId, 'tenant_id' => $tenant],
-                    ['action' => 'suspended WHMCS service'],
-                    $api->maskedKey()
-                );
+                    ['action' => 'suspended WHMCS service']);
             }
             // Any other status (404/409/5xx) is ambiguous → leave it for the
             // Console / SSO gates. Don't risk suspending a healthy service.
@@ -474,9 +472,7 @@ function _swarmz_cron_refreshInvoiceServices(int $invoiceId): void
             _swarmz_hookLog(
                 'InvoicePaid.PlanRefresh',
                 ['serviceid' => $serviceId, 'tenant_id' => $tenantId, 'cycle_anchor' => $cycleAnchor],
-                $result['body'],
-                $api->maskedKey()
-            );
+                $result['body']);
             // v1.27.0: remember the anchor the platform accepted, so the nightly
             // safety net does not re-send this service until its due date moves.
             $body = is_array($result['body'] ?? null) ? $result['body'] : [];
@@ -504,7 +500,11 @@ function _swarmz_cron_refreshInvoiceServices(int $invoiceId): void
 function _swarmz_cron_nudgeMeterCron(string $baseUrl, string $secret): void
 {
     $url = rtrim($baseUrl, '/') . Api::FUNCTIONS_PATH . '/platform-meter-cron';
+    Api::registerSecret($secret);
     try {
+        if (!Api::isSecureBaseUrl($url)) {
+            throw new \RuntimeException('the API base URL is not https; the cron secret was not sent');
+        }
         $ch = curl_init();
         curl_setopt_array($ch, [
             CURLOPT_URL            => $url,
@@ -532,21 +532,10 @@ function _swarmz_cron_nudgeMeterCron(string $baseUrl, string $secret): void
 }
 
 /**
- * Logging wrapper that redacts the bearer key. Mirrors the server module's
- * _swarmz_logModuleCall so cron activity shows in the same Module Log.
+ * Cron/hook activity in the same Module Log as the server module, with every
+ * API key (and the meter cron secret) masked.
  */
-function _swarmz_hookLog(string $action, $request, $response, string $maskedKey = ''): void
+function _swarmz_hookLog(string $action, $request, $response): void
 {
-    if (!function_exists('logModuleCall')) {
-        return;
-    }
-    $replaceVars = ['sk_live_', 'sk_test_', 'Bearer ', 'X-Cron-Secret'];
-    if ($maskedKey !== '') {
-        $replaceVars[] = $maskedKey;
-    }
-    try {
-        logModuleCall('swarmz', $action, $request, $response, $response, $replaceVars);
-    } catch (\Throwable $e) {
-        // Logging must never break the hook.
-    }
+    Helpers::moduleLog($action, $request, $response);
 }
