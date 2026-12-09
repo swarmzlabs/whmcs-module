@@ -62,7 +62,7 @@ add_hook('ClientAreaPage', 1, function ($vars) {
     try {
         if (isset($_GET[PromptBox::CART_REMOVE_PARAM])) {
             // The cart's "remove this prompt" link: the session lets go of it.
-            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY], $_SESSION[PromptBox::SESSION_OFFER_KEY]);
         } else {
             $token = isset($_REQUEST[PromptBox::CART_PARAM]) ? (string) $_REQUEST[PromptBox::CART_PARAM] : '';
             if ($token !== '' && preg_match('/^[a-f0-9]{32}$/', $token)) {
@@ -112,7 +112,7 @@ add_hook('AfterShoppingCartCheckout', 1, function ($vars) {
             }
         }
         if ($bound > 0) {
-            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY], $_SESSION[PromptBox::SESSION_OFFER_KEY]);
             $_SESSION[PromptBox::SESSION_SERVICE_KEY] = $bound;
         }
     } catch (\Throwable $e) {
@@ -140,7 +140,7 @@ add_hook('PreModuleCreate', 1, function ($vars) {
         }
         if ($serviceId > 0 && _swarmz_addon_isSwarmzService($serviceId) && PromptBox::sessionMayBind($token, $serviceId, true)
             && PromptBox::bindToService($token, $serviceId)) {
-            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY], $_SESSION[PromptBox::SESSION_OFFER_KEY]);
             $_SESSION[PromptBox::SESSION_SERVICE_KEY] = $serviceId;
         }
     } catch (\Throwable $e) {
@@ -162,7 +162,7 @@ function _swarmz_addon_cartPromptNotice(): string
             // The "remove this prompt" link was just followed. WHMCS runs the
             // cart's output hooks before ClientAreaPage (which lets go of the
             // prompt too), so this page already renders without it.
-            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY], $_SESSION[PromptBox::SESSION_OFFER_KEY]);
             return '';
         }
         $token = isset($_SESSION[PromptBox::SESSION_KEY]) ? (string) $_SESSION[PromptBox::SESSION_KEY] : '';
@@ -201,12 +201,14 @@ function _swarmz_addon_cartPromptNotice(): string
             (string) $intent->prompt,
             (string) ($_ADDONLANG['cart_prompt_title'] ?? 'Your new workspace will start by building this:'),
             (string) ($_ADDONLANG['cart_prompt_remove'] ?? 'Remove this prompt'),
-            'cart.php?a=view&' . PromptBox::CART_REMOVE_PARAM . '=1'
+            'cart.php?a=view&' . PromptBox::CART_REMOVE_PARAM . '=1',
+            PromptBox::seenUrl(),
+            // The order carries a prompt only after the page that prints this
+            // block has reported that it is on screen (promptbox.php?a=seen).
+            // An order form that does not print it never reports, and the
+            // customer is asked on the confirmation page instead.
+            PromptBox::offerInCart($token)
         );
-        if ($html !== '') {
-            // The order carries the prompt this page has shown, and no other.
-            $_SESSION[PromptBox::SESSION_SHOWN_KEY] = $token;
-        }
         return $html;
     } catch (\Throwable $e) {
         return ''; // never break the cart
@@ -225,6 +227,14 @@ add_hook('ShoppingCartCheckoutOutput', 1, function ($vars) {
 add_hook('DailyCronJob', 2, function ($vars) {
     try {
         PromptBox::purgeStale();
+    } catch (\Throwable $e) {
+        // never break the cron
+    }
+    try {
+        // A key typed on WHMCS's Configure screen is stored as typed: encrypt it.
+        if (PromptBox::serverLibCurrent()) {
+            \WHMCS\Module\Server\Swarmz\Helpers::protectStoredSettings();
+        }
     } catch (\Throwable $e) {
         // never break the cron
     }

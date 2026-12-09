@@ -57,6 +57,7 @@ class ExpressSignup
         'weak_password'       => 422,
         'tos_required'        => 422,
         'rate_limited'        => 429,
+        'site_not_allowed'    => 403,
         'storage_unavailable' => 422,
         'account_exists'      => 409,
         'signup_failed'       => 422,
@@ -186,6 +187,20 @@ class ExpressSignup
         if ($attemptId <= 0 || $recent > PromptBox::EXPRESS_RATE_LIMIT_PER_HOUR) {
             PromptBox::finishExpressAttempt($attemptId, 'rate_limited');
             return self::fail($attemptId <= 0 ? 'storage_unavailable' : 'rate_limited');
+        }
+        // A second ceiling that does not depend on the visitor's address:
+        // the number of sign-ups this store takes per hour from everyone
+        // together. Above it the visitor goes through the cart, as with a
+        // plan that has a price.
+        try {
+            $everyone = PromptBox::countExpressAttemptsAll(3600);
+        } catch (\Throwable $e) {
+            return self::fail('storage_unavailable');
+        }
+        $ceiling = PromptBox::serverLibCurrent() ? \WHMCS\Module\Server\Swarmz\Helpers::expressHourlyCeiling() : 60;
+        if ($everyone > $ceiling) {
+            PromptBox::finishExpressAttempt($attemptId, 'hourly_ceiling');
+            return self::fail('checkout_required');
         }
 
         try {
@@ -379,7 +394,7 @@ class ExpressSignup
                 }
                 if (is_string($redirect) && $redirect !== '') {
                     self::finishAttempt($attemptId, $email, 'ok_sso');
-                    return ['ok' => true, 'redirect' => $redirect];
+                    return ['ok' => true, 'redirect' => self::entryUrl($clientId, $redirect)];
                 }
                 self::log('ExpressSignup.SsoFallback', ['serviceid' => $serviceId], ['note' => 'provisioned but sso mint failed']);
             } else {
@@ -699,7 +714,206 @@ class ExpressSignup
             return false;
         }
         $choice = \WHMCS\Module\Server\Swarmz\Helpers::expressProductChoice();
-        return $choice === null || in_array($pid, $choice, true);
+        if ($choice === null) {
+            // Never chosen: every free product the store shows on its order
+            // form. A hidden one has to be ticked by the store first.
+            return !self::isHiddenProduct($pid);
+        }
+        return in_array($pid, $choice, true);
+    }
+
+    /** True when the product is hidden from the order form. A failed read answers true. */
+    public static function isHiddenProduct(int $pid): bool
+    {
+        try {
+            $row = Capsule::table('tblproducts')->where('id', $pid)->first(['hidden']);
+            if (!$row) {
+                return true;
+            }
+            $hidden = $row->hidden ?? '';
+            return $hidden === 'on' || $hidden === true || (is_numeric($hidden) && (int) $hidden === 1);
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    // ---------------- Which websites may use the sign-up ----------------
+
+    /**
+     * [scheme, host, port] of a web address, or null when it is not one.
+     *
+     * @return array{0:string,1:string,2:int}|null
+     */
+    public static function siteOf(string $url): ?array
+    {
+        $parts = parse_url(trim($url));
+        if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+            return null;
+        }
+        $scheme = strtolower((string) $parts['scheme']);
+        if ($scheme !== 'https' && $scheme !== 'http') {
+            return null;
+        }
+        $host = rtrim(strtolower((string) $parts['host']), '.');
+        if ($host === '' || !preg_match('/^[a-z0-9.\-\[\]:]+$/', $host)) {
+            return null;
+        }
+        return [$scheme, $host, isset($parts['port']) ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80)];
+    }
+
+    /** A host name without a leading "www.". */
+    private static function bareHost(string $host): string
+    {
+        return strpos($host, 'www.') === 0 ? substr($host, 4) : $host;
+    }
+
+    /**
+     * True when the page at $origin (a browser's Origin header) may use the
+     * on-the-spot sign-up of the WHMCS at $systemUrl:
+     *   - this WHMCS's own host, with or without "www.";
+     *   - the domain this WHMCS is a sub-domain of, with or without "www."
+     *     (billing.example.com → example.com and www.example.com);
+     *   - a website the store listed ($sites: host names, see
+     *     Helpers::expressSites()), with or without "www.".
+     * Everything else is refused, and so is a request that names no origin.
+     * Only https pages, unless this WHMCS itself runs on http.
+     *
+     * @param string[] $sites
+     */
+    public static function originAllowed(string $origin, string $systemUrl, array $sites): bool
+    {
+        $origin = trim($origin);
+        // An origin is scheme://host[:port] and nothing more.
+        if (!preg_match('#^https?://[^/?\#@\s]+$#i', $origin)) {
+            return false;
+        }
+        $o = self::siteOf($origin);
+        $w = self::siteOf($systemUrl);
+        if ($o === null || $w === null) {
+            return false;
+        }
+        [$oScheme, $oHost, $oPort] = $o;
+        [$wScheme, $wHost, $wPort] = $w;
+        if ($oScheme !== 'https' && $wScheme === 'https') {
+            return false;
+        }
+        $oBare = self::bareHost($oHost);
+        $oUsualPort = $oPort === ($oScheme === 'https' ? 443 : 80);
+        foreach ($sites as $site) {
+            // A listed name stands for the usual port; one listed with a
+            // port stands for that port only.
+            $site = self::bareHost(strtolower(trim((string) $site)));
+            if ($site !== '' && (($site === $oBare && $oUsualPort) || $site === $oBare . ':' . $oPort)) {
+                return true;
+            }
+        }
+        // The store's own addresses use the port WHMCS uses, or the usual one.
+        if ($oPort !== $wPort && $oPort !== ($oScheme === 'https' ? 443 : 80)) {
+            return false;
+        }
+        $wBare = self::bareHost($wHost);
+        if ($oBare === $wBare) {
+            return true;
+        }
+        if (filter_var(trim($wHost, '[]'), FILTER_VALIDATE_IP) !== false) {
+            return false;
+        }
+        $dot = strpos($wBare, '.');
+        if ($dot === false) {
+            return false;
+        }
+        $parent = substr($wBare, $dot + 1);
+        return $oBare === $parent && self::isOwnDomain($parent);
+    }
+
+    /**
+     * False for a name that is a registry's ending rather than somebody's
+     * domain ("com", "co.uk", "com.au"): a single label, or a two-letter
+     * country ending under one of the words registries use there. Such a
+     * WHMCS (example.co.uk) is its own domain and has no domain above it.
+     */
+    private static function isOwnDomain(string $domain): bool
+    {
+        $labels = explode('.', $domain);
+        if (count($labels) < 2) {
+            return false;
+        }
+        if (count($labels) === 2 && strlen($labels[1]) === 2) {
+            $registry = ['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'or', 'ne', 'go', 'gob', 'gv', 'mil', 'nom', 'sch',
+                'ltd', 'plc', 'me', 'biz', 'info', 'name', 'firm', 'store', 'asso', 'gouv', 'presse', 'school', 'nome',
+                'blog', 'shop', 'web', 'ind', 'gen', 'art', 'int', 'res'];
+            if (in_array($labels[0], $registry, true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ---------------- The new customer's way into the editor ----------------
+
+    /**
+     * The address the widget sends the new customer's browser to: a page of
+     * this WHMCS (promptbox.php?a=enter) that marks the browser as known for
+     * the new account (Helpers::issueReturnProof — the customer has just set
+     * its password here) and then goes on to $redirect. The widget itself
+     * runs on another website and cannot be handed a cookie of this one.
+     * Valid for two minutes. Answers $redirect itself when it cannot be made.
+     */
+    public static function entryUrl(int $clientId, string $redirect): string
+    {
+        try {
+            if ($clientId <= 0 || !PromptBox::serverLibCurrent()) {
+                return $redirect;
+            }
+            $secret = \WHMCS\Module\Server\Swarmz\Helpers::localSecret();
+            if ($secret === '') {
+                return $redirect;
+            }
+            $payload = json_encode(['c' => $clientId, 'e' => time() + 120, 'u' => $redirect]);
+            $sealed = is_string($payload) ? \WHMCS\Module\Server\Swarmz\Helpers::seal($payload) : '';
+            if ($sealed === '') {
+                return $redirect;
+            }
+            $url = rtrim(PromptBox::systemUrl(), '/') . '/modules/addons/swarmz/promptbox.php?a=enter'
+                . '&t=' . rtrim(strtr(base64_encode($sealed), '+/', '-_'), '=')
+                . '&m=' . hash_hmac('sha256', 'enter-v1|' . $sealed, $secret);
+            return strlen($url) <= 3000 && preg_match('#^https?://#i', $url) ? $url : $redirect;
+        } catch (\Throwable $e) {
+            return $redirect;
+        }
+    }
+
+    /**
+     * Answer promptbox.php?a=enter: check the two values entryUrl() made,
+     * mark the browser as known for that account, and return where to go.
+     * '' when they are not ours or are older than two minutes.
+     */
+    public static function openEntry(string $t, string $m): string
+    {
+        try {
+            if (!preg_match('/^[A-Za-z0-9_-]{16,4000}$/', $t) || !preg_match('/^[a-f0-9]{64}$/', $m)
+                || !PromptBox::serverLibCurrent()) {
+                return '';
+            }
+            $sealed = base64_decode(strtr($t, '-_', '+/'), true);
+            $secret = \WHMCS\Module\Server\Swarmz\Helpers::localSecret();
+            if (!is_string($sealed) || $sealed === '' || $secret === ''
+                || !hash_equals(hash_hmac('sha256', 'enter-v1|' . $sealed, $secret), $m)) {
+                return '';
+            }
+            $payload = json_decode(\WHMCS\Module\Server\Swarmz\Helpers::unseal($sealed), true);
+            if (!is_array($payload)) {
+                return '';
+            }
+            $url = isset($payload['u']) && is_string($payload['u']) ? $payload['u'] : '';
+            if ((int) ($payload['e'] ?? 0) < time() || !preg_match('#^https?://[^\s]+$#i', $url)) {
+                return '';
+            }
+            \WHMCS\Module\Server\Swarmz\Helpers::issueReturnProof((int) ($payload['c'] ?? 0));
+            return $url;
+        } catch (\Throwable $e) {
+            return '';
+        }
     }
 
     /**
@@ -907,7 +1121,9 @@ class ExpressSignup
                     return null;
                 }
                 try {
-                    $apiKey = trim((string) \WHMCS\Module\Server\Swarmz\Helpers::addonSetting('API Key', ''));
+                    $apiKey = PromptBox::serverLibCurrent()
+                        ? \WHMCS\Module\Server\Swarmz\Helpers::addonApiKey()
+                        : trim((string) \WHMCS\Module\Server\Swarmz\Helpers::addonSetting('API Key', ''));
                     if ($apiKey === '') {
                         return null;
                     }

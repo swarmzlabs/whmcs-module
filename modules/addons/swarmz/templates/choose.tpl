@@ -23,6 +23,8 @@
 .swz-choose .swz-choose-new { margin-top: 22px; padding-top: 18px; border-top: 1px solid rgba(0,0,0,.1); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 .swz-choose .swz-choose-new p { margin: 0; opacity: .7; }
 .swz-choose .swz-choose-error { margin: 0 0 16px; }
+.swz-choose .swz-choose-origin { margin: -8px 0 18px; font-size: 14px; }
+.swz-choose .swz-choose-origin .btn-link { padding: 0; vertical-align: baseline; }
 </style>
 <div class="swz-choose">
     <p class="swz-choose-lede">{$L.choose_lede|escape}</p>
@@ -31,6 +33,12 @@
     {/if}
     {if $promptText}
         <div class="swz-choose-prompt"><b>{$L.choose_building|escape}</b>{$promptText|escape}</div>
+        <form method="post" action="{$chooserUrl|escape}" class="swz-choose-origin">
+            {if $swzFormToken}<input type="hidden" name="token" value="{$swzFormToken}" />{elseif $token}<input type="hidden" name="token" value="{$token}" />{/if}
+            <input type="hidden" name="swz_ec_action" value="discard" />
+            <input type="hidden" name="swz_ec_prompt" value="{$promptMark|escape}" />
+            {$L.choose_from_link|escape} <button type="submit" class="btn btn-link">{$L.choose_discard|escape}</button>
+        </form>
     {/if}
 
     {if $workspaces}

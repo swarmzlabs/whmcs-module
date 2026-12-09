@@ -216,8 +216,26 @@ string shown to a client or admin.
 - **The upgrade link keeps the browser's WHMCS login.** A customer who picks
   a plan inside the editor lands on WHMCS's upgrade page as whoever they are
   signed in as. A browser with no WHMCS login of any kind is signed in from
-  the link only when the account has a single login; otherwise WHMCS asks
-  for the login first.
+  the link only when this WHMCS already knows it: it gave that browser a
+  signed cookie when the customer opened the editor from the client area (or
+  finished the sign-up without checkout) for that same account, within the
+  last 30 days, and since then the customer has not logged out there and no
+  password or user of the account has changed.
+  The account also has to have a single login. In every other case WHMCS
+  asks for the login first. What the Swarmz platform answers is never enough
+  to sign anyone in, and the link works only for an active or suspended
+  service of a Swarmz product.
+- **The API key is stored encrypted**, with WHMCS's own encryption, wherever
+  it is entered: in a server's Password field or in the addon's settings (a
+  key typed on the addon's Configure screen is encrypted when the console is
+  next opened, at the latest by the next daily cron run).
+- **In-console updates need the publisher's signature.** A release is
+  installed only when its ZIP carries a valid signature made with a key that
+  is not kept on GitHub.
+- **Sign-up without checkout answers only your own websites**: your WHMCS
+  address, the domain it sits under, and the websites you list on the Prompt
+  Box page. It allows 10 tries per visitor and hour and a number of sign-ups
+  per hour for everyone together that you set.
 - **Admins open a customer's workspace from the service's admin tab**, with
   the admin form token; the Module Log records which admin did.
 
@@ -242,7 +260,8 @@ string shown to a client or admin.
 encoded), a cron of its own (rides standard WHMCS automation), Composer/Node/
 shell access, `allow_url_fopen` (all HTTP via curl), or database changes (two
 small self-created `mod_swarmz_*` tables; your schema is never altered and
-updates never touch your data). Update integrity uses PHP's built-in SHA-256.
+updates never touch your data). Update integrity uses PHP's built-in SHA-256
+and its OpenSSL extension (for the publisher's signature).
 
 The **Console → Updates** page runs a preflight that verifies the `zip`
 extension, GitHub reachability, and folder writability — and says exactly what
@@ -267,7 +286,7 @@ unzip it at your WHMCS root. It lays down two modules:
 
 **Preferred: one click in the admin.** The Reseller Console's **Updates** page
 checks this repo's latest release, verifies the download against its published
-SHA-256, backs up the live module folders, warns about any files you
+SHA-256 and the publisher's signature, backs up the live module folders, warns about any files you
 hand-edited, and installs on an explicit click. Settings, mappings, and
 customer data are never touched. It needs the `zip` extension and the module
 folders owned by the PHP user (dirs `755`, files `644`, never `777`) — the

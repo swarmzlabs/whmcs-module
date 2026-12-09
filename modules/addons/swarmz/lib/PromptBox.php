@@ -220,6 +220,88 @@ class PromptBox
             ->count();
     }
 
+    /** Outcomes that never reached the sign-up itself; the hourly ceiling does not count them. */
+    const EXPRESS_NOT_COUNTED = ['rate_limited', 'hourly_ceiling', 'site_not_allowed'];
+
+    /**
+     * Express-signup attempts from everyone within the trailing
+     * $sinceSeconds — those that got past the per-visitor limit. Requests a
+     * limit turned away are left out, so one visitor hammering the endpoint
+     * cannot use up the allowance of all the others.
+     */
+    public static function countExpressAttemptsAll(int $sinceSeconds): int
+    {
+        self::ensureSchema();
+        $since = date('Y-m-d H:i:s', time() - $sinceSeconds);
+        return (int) Capsule::table(self::ATTEMPTS_TABLE)
+            ->where('created_at', '>=', $since)
+            ->where(function ($q) {
+                $q->whereNull('step')->orWhereNotIn('step', self::EXPRESS_NOT_COUNTED);
+            })
+            ->count();
+    }
+
+    /**
+     * Remember that the sign-up was asked for from a website that is not on
+     * the store's list, so the console can name it. One row per website per
+     * hour and at most 20 an hour in all. Best-effort, never throws.
+     */
+    public static function noteRefusedSite(string $host): void
+    {
+        $host = strtolower(trim($host));
+        if (!preg_match('/^[a-z0-9.\-]{1,253}(:\d{1,5})?$/', $host)) {
+            return;
+        }
+        try {
+            self::ensureSchema();
+            $since = date('Y-m-d H:i:s', time() - 3600);
+            $recent = Capsule::table(self::ATTEMPTS_TABLE)->where('step', 'site_not_allowed')->where('created_at', '>=', $since);
+            if ((clone $recent)->count() >= 20 || (clone $recent)->where('note', $host)->exists()) {
+                return;
+            }
+            Capsule::table(self::ATTEMPTS_TABLE)->insert([
+                'ip'         => '',
+                'created_at' => date('Y-m-d H:i:s'),
+                'step'       => 'site_not_allowed',
+                'note'       => $host,
+            ]);
+        } catch (\Throwable $e) {
+            // best-effort
+        }
+    }
+
+    /**
+     * Websites the sign-up was refused for in the last $days days, newest
+     * first (host names, at most 5).
+     *
+     * @return string[]
+     */
+    public static function recentRefusedSites(int $days = 7): array
+    {
+        try {
+            self::ensureSchema();
+            $rows = Capsule::table(self::ATTEMPTS_TABLE)
+                ->where('step', 'site_not_allowed')
+                ->where('created_at', '>=', date('Y-m-d H:i:s', time() - $days * 86400))
+                ->orderBy('id', 'desc')
+                ->limit(100)
+                ->get(['note']);
+            $out = [];
+            foreach ($rows as $r) {
+                $host = strtolower(trim((string) ($r->note ?? '')));
+                if ($host !== '' && preg_match('/^[a-z0-9.\-]{1,253}(:\d{1,5})?$/', $host)) {
+                    $out[$host] = $host;
+                }
+                if (count($out) >= 5) {
+                    break;
+                }
+            }
+            return array_values($out);
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
     /** True when the intents table exists (addon activated at least once). */
     public static function schemaReady(): bool
     {
@@ -678,7 +760,7 @@ class PromptBox
      * full, and a link that takes it off the order. Plain markup with the
      * client theme's own alert class, so it sits in any order form.
      */
-    public static function cartNoticeHtml(string $prompt, string $title, string $removeLabel, string $removeUrl): string
+    public static function cartNoticeHtml(string $prompt, string $title, string $removeLabel, string $removeUrl, string $seenUrl = '', string $seenCode = ''): string
     {
         $prompt = trim($prompt);
         if ($prompt === '') {
@@ -687,11 +769,90 @@ class PromptBox
         $e = static function (string $s): string {
             return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         };
-        return '<div class="alert alert-info swz-cart-prompt" style="text-align:left;margin:16px 0;">'
+        $html = '<div class="alert alert-info swz-cart-prompt" style="text-align:left;margin:16px 0;">'
             . '<strong>' . $e($title) . '</strong>'
             . '<div style="margin:8px 0;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;">' . $e($prompt) . '</div>'
             . '<a href="' . $e($removeUrl) . '">' . $e($removeLabel) . '</a>'
             . '</div>';
+        // The page tells this WHMCS that the block is really on screen: the
+        // order carries the prompt only after that (see offerInCart()).
+        if ($seenUrl !== '' && preg_match('/^[a-f0-9]{32}$/', $seenCode)) {
+            // sendBeacon where the browser has it: the report then also
+            // arrives when the customer moves on at once.
+            $html .= '<script>(function(){try{var b=document.querySelector(".swz-cart-prompt");'
+                . 'if(!b||!b.getClientRects().length)return;'
+                . 'var u=' . json_encode($seenUrl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ';'
+                . 'try{if(navigator.sendBeacon&&window.URLSearchParams&&navigator.sendBeacon(u,new URLSearchParams({n:"' . $seenCode . '"})))return;}catch(e){}'
+                . 'var x=new XMLHttpRequest();'
+                . 'x.open("POST",' . json_encode($seenUrl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ',true);'
+                . 'x.setRequestHeader("Content-Type","application/x-www-form-urlencoded");'
+                . 'x.send("n=' . $seenCode . '");}catch(e){}})();</script>';
+        }
+        return $html;
+    }
+
+    /**
+     * True when the provisioning module's files (modules/servers/swarmz) are
+     * of this version: they know the encrypted settings and the rest of what
+     * this addon asks of them. False while the two folders differ, as after
+     * a partial upload; the addon then keeps to what every version has.
+     */
+    public static function serverLibCurrent(): bool
+    {
+        return class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
+            && method_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers', 'protectStoredSettings');
+    }
+
+    /** Session key: the prompt the cart has put on a page, with the code that page reports back. */
+    const SESSION_OFFER_KEY = 'swarmz_prompt_offer';
+
+    /**
+     * The cart or checkout page is about to print the prompt $token. Returns
+     * the code its page sends back (promptbox.php?a=seen) once the block is
+     * on screen; the same code as long as the session carries this prompt.
+     */
+    public static function offerInCart(string $token): string
+    {
+        $offer = isset($_SESSION[self::SESSION_OFFER_KEY]) && is_array($_SESSION[self::SESSION_OFFER_KEY])
+            ? $_SESSION[self::SESSION_OFFER_KEY] : [];
+        if (isset($offer['t'], $offer['n']) && is_string($offer['t']) && is_string($offer['n'])
+            && hash_equals($offer['t'], $token) && preg_match('/^[a-f0-9]{32}$/', $offer['n'])) {
+            return $offer['n'];
+        }
+        try {
+            $code = bin2hex(random_bytes(16));
+        } catch (\Throwable $e) {
+            return '';
+        }
+        $_SESSION[self::SESSION_OFFER_KEY] = ['t' => $token, 'n' => $code];
+        return $code;
+    }
+
+    /**
+     * A page reports that it has the prompt block on screen. True, and the
+     * prompt counts as shown from now on, when $code is the one this session
+     * was given for the prompt it still carries.
+     */
+    public static function confirmSeen(string $code): bool
+    {
+        $offer = isset($_SESSION[self::SESSION_OFFER_KEY]) && is_array($_SESSION[self::SESSION_OFFER_KEY])
+            ? $_SESSION[self::SESSION_OFFER_KEY] : [];
+        $token = isset($_SESSION[self::SESSION_KEY]) ? (string) $_SESSION[self::SESSION_KEY] : '';
+        if ($token === '' || !isset($offer['t'], $offer['n']) || !is_string($offer['t']) || !is_string($offer['n'])
+            || !preg_match('/^[a-f0-9]{32}$/', $code)
+            || !hash_equals($offer['n'], $code) || !hash_equals($offer['t'], $token)) {
+            return false;
+        }
+        $_SESSION[self::SESSION_SHOWN_KEY] = $token;
+        return true;
+    }
+
+    /** The address, on the host the visitor is on, that confirmSeen() answers. */
+    public static function seenUrl(): string
+    {
+        $base = (string) (parse_url(self::systemUrl(), PHP_URL_PATH) ?: '');
+        $path = rtrim($base, '/') . '/modules/addons/swarmz/promptbox.php?a=seen';
+        return preg_match('#^/[A-Za-z0-9_\-./~?=]*$#', $path) ? $path : '';
     }
 
     /**

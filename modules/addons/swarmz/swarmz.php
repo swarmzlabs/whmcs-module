@@ -69,7 +69,7 @@ function swarmz_config()
             . 'Works together with the Swarmz provisioning module.',
         'author'      => 'Swarmz Labs',
         'language'    => 'english',
-        'version'     => '1.29.0',
+        'version'     => '1.30.0',
         'fields'      => [
             'API Key' => [
                 'FriendlyName' => 'API Key',
@@ -127,6 +127,14 @@ function swarmz_upgrade($vars)
     // Remove working folders an earlier in-admin update left beside the module.
     try {
         \WHMCS\Module\Addon\Swarmz\Updater::sweepWorkingDirs();
+    } catch (\Throwable $e) {
+        // the console repeats this on its next load
+    }
+    // The API key and the meter secret are kept encrypted from 1.30.0 on.
+    try {
+        if (PromptBox::serverLibCurrent()) {
+            \WHMCS\Module\Server\Swarmz\Helpers::protectStoredSettings();
+        }
     } catch (\Throwable $e) {
         // the console repeats this on its next load
     }
@@ -295,6 +303,12 @@ function _swarmz_addon_clientArea($vars)
                 $r = ExistingCustomer::launchService($clientId, (int) ($_POST['serviceid'] ?? 0), $token);
             } elseif ($act === 'new') {
                 $r = ExistingCustomer::startNew($clientId, $token);
+            } elseif ($act === 'discard') {
+                // The customer does not want this text: the session lets go
+                // of it and nothing is built or ordered.
+                unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY],
+                    $_SESSION[PromptBox::SESSION_OFFER_KEY], $_SESSION[PromptBox::SESSION_CART_KEY]);
+                ExistingCustomer::redirect(rtrim(PromptBox::systemUrl(), '/') . '/clientarea.php');
             }
             if (($r['action'] ?? '') === 'redirect') {
                 if (!empty($r['clear_token'])) {
