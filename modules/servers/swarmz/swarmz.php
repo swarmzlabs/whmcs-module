@@ -136,16 +136,14 @@ function _swarmz_planConfigOption(): array
                 $options[$code] = $label . $priceSuffix . '  [' . $code . ']';
             }
         } else {
-            $note = ' No named plans were loaded (the platform-plans endpoint may '
-                . 'be unavailable, or your API key is not set yet). Set your key in '
-                . 'the server Password field or the Reseller Console addon, define '
-                . 'your plans in the Swarmz admin area, then reopen this tab.';
+            $note = ' No plans could be loaded yet: enter your API key under System Settings > '
+                . 'Addon Modules > Swarmz Reseller Console > Configure (or on the server), '
+                . 'then reopen this tab.';
         }
     } catch (\Throwable $e) {
         // Belt-and-braces — fetchPlansSafe already swallows, but never let the
         // config screen throw.
-        $note = ' Could not load named plans — check your API key and that the '
-            . 'platform-plans endpoint is reachable.';
+        $note = ' The plans could not be loaded just now. Check the API key, then reopen this tab.';
     }
 
     return [
@@ -153,10 +151,9 @@ function _swarmz_planConfigOption(): array
         'Type'         => 'dropdown',
         'Options'      => $options,
         'Default'      => $none,
-        'Description'  => 'Pick the named plan this product provisions — its '
-            . 'entitlements (credits, limits, compute, cloud budget) are resolved '
-            . 'server-side from the plan. A plan MUST be selected; provisioning '
-            . 'fails with a clear error otherwise.' . $note,
+        'Description'  => 'The plan this product sells. It decides the credits and limits each '
+            . 'customer gets; your price is set on the Pricing tab. Required: without a plan '
+            . 'no workspace can be set up.' . $note,
     ];
 }
 
@@ -235,7 +232,8 @@ function swarmz_CreateAccount(array $params)
     // no plan selected there is nothing to provision against, so fail fast with
     // an actionable message rather than creating an entitlement-less workspace.
     if ($planCode === '') {
-        return 'Swarmz: select a Swarmz plan on the product\'s Module Settings tab before provisioning.';
+        return 'No plan is selected on this product, so no workspace was set up. '
+            . 'Choose a plan on the Module Settings tab of the product (System Settings > Products/Services).';
     }
 
     $api = null;
@@ -331,8 +329,8 @@ function swarmz_CreateAccount(array $params)
 
         return 'success';
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('CreateAccount.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
-        return Helpers::formatError($e, $api ? $api->maskedKey() : null);
+        _swarmz_logModuleCall('CreateAccount.Error', Helpers::paramsForLog($params), _swarmz_errorForLog($e));
+        return Helpers::lifecycleError('CreateAccount', $e, $api ? $api->maskedKey() : null);
     }
 }
 
@@ -434,7 +432,8 @@ function swarmz_ChangePackage(array $params)
     // The new plan is identified solely by plan_code; without one there is
     // nothing to change the workspace to. Fail with a clear message.
     if ($planCode === '') {
-        return 'Swarmz: select a Swarmz plan on the product\'s Module Settings tab before changing the package.';
+        return 'No plan is selected on the new product, so the workspace was not moved. '
+            . 'Choose a plan on the Module Settings tab of the product (System Settings > Products/Services).';
     }
 
     $api = null;
@@ -471,8 +470,8 @@ function swarmz_ChangePackage(array $params)
 
         return 'success';
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('ChangePackage.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
-        return Helpers::formatError($e, $api ? $api->maskedKey() : null);
+        _swarmz_logModuleCall('ChangePackage.Error', Helpers::paramsForLog($params), _swarmz_errorForLog($e));
+        return Helpers::lifecycleError('ChangePackage', $e, $api ? $api->maskedKey() : null);
     }
 }
 
@@ -1289,61 +1288,58 @@ function swarmz_AdminServicesTabFields(array $params)
 {
     $serviceId = (int) ($params['serviceid'] ?? 0);
     $tenantId = Helpers::getTenantId($serviceId);
-    $dashboardUrl = Helpers::getDashboardUrl($serviceId);
 
-    $tenantLabel = $tenantId !== null
-        ? '<code style="font-size:12px;">' . htmlspecialchars($tenantId, ENT_QUOTES) . '</code>'
-        : '<em>not provisioned yet</em>';
+    // The workspace id and dashboard address are WHMCS custom fields on this
+    // page already ("Swarmz Tenant ID", "Swarmz Dashboard URL"), so this one
+    // row says what state the workspace is in and offers what can be done.
+    $status = '';
+    try {
+        $status = (string) \WHMCS\Database\Capsule::table('tblhosting')->where('id', $serviceId)->value('domainstatus');
+    } catch (\Throwable $e) {
+        $status = (string) ($params['status'] ?? '');
+    }
 
-    // Admin SSO (v1.11.0): the actionable link — mints a fresh platform-sso
-    // redirect via the Reseller Console addon and lands the admin INSIDE the
-    // customer's workspace, signed in. The plain dashboard URL below is kept
-    // as reference, but unauthenticated it only shows the tenant's login.
-    $ssoLink = '<em>not provisioned yet</em>';
-    if ($tenantId !== null) {
-        if (Helpers::addonSetting('version') !== null) {
-            $ssoUrl = 'addonmodules.php?module=swarmz&swarmz_action=adminsso&serviceid=' . $serviceId;
-            // Carries the admin form token, so the sign-in only ever starts
-            // from this button.
-            if (function_exists('generate_token')) {
-                try {
-                    $adminToken = generate_token('plain');
-                } catch (\Throwable $e) {
-                    $adminToken = null;
-                }
-                if (is_string($adminToken) && preg_match('/^[A-Za-z0-9]{16,128}$/', $adminToken)) {
-                    $ssoUrl .= '&token=' . $adminToken;
-                }
+    $style = 'style="font-size:14px;"';
+    if ($tenantId === null || $tenantId === '') {
+        $cell = '<span ' . $style . '>Not set up yet. Run <strong>Create</strong> under Module Commands to set up the workspace.</span>';
+    } elseif ($status === 'Terminated' || $status === 'Cancelled') {
+        $cell = '<span ' . $style . '>Ended. This service&rsquo;s workspace no longer exists, so it cannot be opened.</span>';
+    } elseif ($status === 'Suspended') {
+        $cell = '<span ' . $style . '>Suspended. The workspace is paused and cannot be opened until you <strong>Unsuspend</strong> the service.</span>';
+    } elseif (Helpers::addonSetting('version') === null) {
+        $cell = '<span ' . $style . '>Set up. Activate the Swarmz Reseller Console addon to open the workspace from here.</span>';
+    } else {
+        // Admin SSO (v1.11.0): mints a fresh platform-sso redirect via the
+        // Reseller Console addon and lands the admin inside the customer's
+        // workspace, signed in.
+        $ssoUrl = 'addonmodules.php?module=swarmz&swarmz_action=adminsso&serviceid=' . $serviceId;
+        // Carries the admin form token, so the sign-in only ever starts
+        // from this button.
+        if (function_exists('generate_token')) {
+            try {
+                $adminToken = generate_token('plain');
+            } catch (\Throwable $e) {
+                $adminToken = null;
             }
-            $ssoLink = '<a id="swz-open-workspace" href="' . htmlspecialchars($ssoUrl, ENT_QUOTES) . '" target="_blank" rel="noopener" '
-                . 'class="btn btn-sm btn-info">Open workspace (signs you in) &raquo;</a>';
-            // WHMCS's own sign-in button at the top of this page needs a
-            // server record. A store that keeps its API key in the Reseller
-            // Console has none, so there that button opens this link.
-            if (empty($params['serverid']) && empty($params['server'])) {
-                $ssoLink .= '<script>(function(){var l=document.getElementById("swz-open-workspace"),'
-                    . 'b=document.querySelector("button[onclick*=singlesignon]");'
-                    . 'if(l&&b){b.onclick=function(){l.click();return false;};}})();</script>';
+            if (is_string($adminToken) && preg_match('/^[A-Za-z0-9]{16,128}$/', $adminToken)) {
+                $ssoUrl .= '&token=' . $adminToken;
             }
-        } else {
-            $ssoLink = '<em>activate the Swarmz Reseller Console addon to enable one-click admin sign-in</em>';
+        }
+        $cell = '<a id="swz-open-workspace" href="' . htmlspecialchars($ssoUrl, ENT_QUOTES) . '" target="_blank" rel="noopener" '
+            . 'class="btn btn-sm btn-default">Open workspace</a> '
+            . '<span ' . $style . '>Signs you in to the customer&rsquo;s workspace in a new tab.</span>';
+        // WHMCS's own sign-in button at the top of this page needs a
+        // server record. A store that keeps its API key in the Reseller
+        // Console has none, so there that button opens this link.
+        if (empty($params['serverid']) && empty($params['server'])) {
+            $cell .= '<script>(function(){var l=document.getElementById("swz-open-workspace"),'
+                . 'b=document.querySelector("button[onclick*=singlesignon]");'
+                . 'if(l&&b){b.onclick=function(){l.click();return false;};}})();</script>';
         }
     }
 
-    // Only an https URL becomes a link; anything else is shown as plain text.
-    if ($dashboardUrl === null) {
-        $dashLink = '<em>not provisioned yet</em>';
-    } elseif (preg_match('#^https://#i', $dashboardUrl)) {
-        $dashLink = '<a href="' . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '" target="_blank" rel="noopener noreferrer">'
-            . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '</a> <span style="opacity:.6;">(unauthenticated link)</span>';
-    } else {
-        $dashLink = '<code style="font-size:12px;">' . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '</code>';
-    }
-
     return [
-        'Swarmz Tenant'    => $tenantLabel,
-        'Swarmz Workspace' => $ssoLink,
-        'Swarmz Dashboard' => $dashLink,
+        'Swarmz Workspace' => $cell,
     ];
 }
 
@@ -1641,11 +1637,12 @@ function _swarmz_simpleLifecycle(string $hookName, string $endpoint, array $para
         // for a missing/already-gone tenant, never 404. (An earlier 404-is-benign
         // guard here was dead code and was removed in v1.7.0.) A 410 on
         // suspend/unsuspend (terminated workspace) still surfaces as a normal error.
-        _swarmz_logModuleCall($hookName . '.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage(), 'status' => $e->getStatusCode()]);
-        return Helpers::formatError($e, $api->maskedKey());
+        // The plain sentence goes to the admin; the platform's code stays in the Module Log.
+        _swarmz_logModuleCall($hookName . '.Error', Helpers::paramsForLog($params), _swarmz_errorForLog($e));
+        return Helpers::lifecycleError($hookName, $e, $api ? $api->maskedKey() : null);
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall($hookName . '.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
-        return Helpers::formatError($e, $api ? $api->maskedKey() : null);
+        _swarmz_logModuleCall($hookName . '.Error', Helpers::paramsForLog($params), _swarmz_errorForLog($e));
+        return Helpers::lifecycleError($hookName, $e, $api ? $api->maskedKey() : null);
     }
 }
 
@@ -1771,6 +1768,25 @@ function _swarmz_ssoFriendlyError(SwarmzApiException $e): string
             return 'The editor could not be opened just now. Please try again — '
                 . 'if this keeps happening, contact support.';
     }
+}
+
+/**
+ * What a failed module command writes to the Module Log: the platform's raw
+ * message, HTTP status and error code (the admin sees a plain sentence).
+ *
+ * @param \Throwable $e
+ * @return array<string,mixed>
+ */
+function _swarmz_errorForLog(\Throwable $e): array
+{
+    $out = ['error' => $e->getMessage()];
+    if ($e instanceof SwarmzException) {
+        $out['status'] = $e->getStatusCode();
+        if ($e->getErrorCode() !== '') {
+            $out['code'] = $e->getErrorCode();
+        }
+    }
+    return $out;
 }
 
 /**

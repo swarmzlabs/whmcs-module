@@ -37,3 +37,6 @@ jobs:
           php test/cycle-sync-harness.php
           php test/updater-sweep.php
           php test/function-names.php
+          php test/setup-checklist.php
+          php test/settings-clean.php
+          php test/lifecycle-messages.php

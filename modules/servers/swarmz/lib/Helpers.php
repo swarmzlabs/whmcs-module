@@ -545,7 +545,17 @@ class Helpers
     /** Optional host support URL shown in the client-area panel. */
     public static function supportUrl(): string
     {
-        return trim((string) self::addonSetting('Support URL', ''));
+        return self::webLink((string) self::addonSetting('Support URL', ''));
+    }
+
+    /**
+     * The value when it is an http(s) web address, otherwise ''. A saved
+     * support link that is not a web address is not shown at all.
+     */
+    public static function webLink(string $value): string
+    {
+        $value = trim($value);
+        return preg_match('#^https?://[^\s<>"]+$#i', $value) ? $value : '';
     }
 
     /** Valid client-area themes (v1.13.0). First entry is the default. */
@@ -1315,6 +1325,69 @@ class Helpers
             return $msg !== '' ? $msg : 'Swarmz API error.';
         }
         return 'Swarmz: ' . ($msg !== '' ? $msg : get_class($e));
+    }
+
+    /**
+     * The answer WHMCS shows the admin when a module command (Create,
+     * Suspend, Unsuspend, Terminate, Change Package) fails: a plain sentence
+     * that says what happened and what to do. The platform's own code stays
+     * in the Module Log entry the caller writes. Answers that have no plain
+     * sentence here fall back to formatError(). Never contains the API key.
+     *
+     * @param string      $action    CreateAccount | SuspendAccount | UnsuspendAccount | TerminateAccount | ChangePackage
+     * @param \Throwable  $e
+     * @param string|null $maskedKey
+     */
+    public static function lifecycleError(string $action, \Throwable $e, ?string $maskedKey = null): string
+    {
+        $what = [
+            'CreateAccount'    => 'set up',
+            'SuspendAccount'   => 'suspended',
+            'UnsuspendAccount' => 'unsuspended',
+            'TerminateAccount' => 'ended',
+            'ChangePackage'    => 'moved to the new plan',
+        ];
+        $verb = $what[$action] ?? 'changed';
+        if ($e instanceof SwarmzApiException) {
+            $status = $e->getStatusCode();
+            $code = strtolower($e->getErrorCode());
+            if ($status === 410 || $code === 'terminated' || $code === 'workspace_terminated') {
+                return 'The workspace of this service was already ended (Terminate), so it cannot be ' . $verb . '. '
+                    . 'Place a new order for the product to give the customer a new workspace.';
+            }
+            if ($code === 'tenant_not_found' || $code === 'workspace_not_found' || $code === 'not_found' || $status === 404) {
+                return 'This service has no workspace yet, so it cannot be ' . $verb . '. '
+                    . 'Run Create (Module Commands) first; the Module Log shows why an earlier Create failed.';
+            }
+            if ($status === 401 || $status === 403 || $code === 'unauthorized' || $code === 'invalid_key' || $code === 'forbidden') {
+                return 'The Swarmz API key was rejected, so nothing was ' . $verb . '. '
+                    . 'Check the key under System Settings > Addon Modules > Swarmz Reseller Console > Configure.';
+            }
+            if ($status === 429 || $code === 'rate_limited') {
+                return 'Too many requests reached the platform just now, so nothing was ' . $verb . '. Try again in a minute.';
+            }
+            if ($code === 'account_inactive') {
+                return 'Your Swarmz partner account is not active, so nothing was ' . $verb . '. Contact Swarmz support.';
+            }
+            if ($code === 'invalid_plan' || $code === 'plan_not_found' || $code === 'unknown_plan') {
+                return 'The plan selected on this product does not exist in your Swarmz account, so nothing was ' . $verb . '. '
+                    . 'Choose another plan on the product\'s Module Settings tab.';
+            }
+            if ($status >= 500) {
+                return 'The platform could not answer just now (error ' . $status . '), so nothing was ' . $verb . '. '
+                    . 'Try again in a few minutes.';
+            }
+            return self::formatError($e, $maskedKey);
+        }
+        if ($e instanceof SwarmzTransportException && strpos($e->getMessage(), 'Network error') === 0) {
+            return 'The platform could not be reached, so nothing was ' . $verb . '. Try again in a few minutes; '
+                . 'the Module Log has the details.';
+        }
+        if ($e instanceof SwarmzTransportException && $e->getStatusCode() >= 500) {
+            return 'The platform could not answer just now (error ' . $e->getStatusCode() . '), so nothing was ' . $verb . '. '
+                . 'Try again in a few minutes.';
+        }
+        return self::formatError($e, $maskedKey);
     }
 
     // ---------------- Prompt-box bridge (addon-owned storage) ----------------

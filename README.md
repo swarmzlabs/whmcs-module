@@ -33,8 +33,8 @@ their workspace — the host's verified custom editor domain when configured,
 otherwise the platform apex. No Swarmz login prompt. Since 1.11.0 the admin
 **Service Details** tab has the equivalent for staff: **Open workspace (signs
 you in)** mints an admin SSO redirect via the Reseller Console and lands the
-admin inside the customer's workspace (the dashboard URL row remains as a
-plain unauthenticated reference).
+admin inside the customer's workspace. On a suspended or ended service the
+row shows that state instead of the button.
 Transient network/gateway blips are retried automatically (1.9.0), and any
 refusal (suspended, cancelled, still provisioning) surfaces as a
 plain-language, unbranded message.
@@ -159,7 +159,7 @@ truth; the Reseller Console → **Credit Packs** page mirrors that catalog:
    on console view). Top-up credits expire after 12 months. The client area
    shows a "Buy more" button whenever the product has an orderable mapped pack,
    with the checkout flow (direct invoice / standard cart / Lagom) selectable
-   on the console's Appearance page.
+   on the console's Settings page.
 
 **Plan upgrades** — self-serve upgrades need no extra module wiring: enable
 WHMCS's native **Upgrade/Downgrade** on your products (product → Upgrades tab,
@@ -173,13 +173,19 @@ downgrade applies caps now and takes full effect at renewal).
 against `platform-sso` with a non-existent tenant id (read-only, no side
 effects).
 
-**Admin: Reseller Console** — an activatable WHMCS *addon* module (Setup → Addon
-Modules) that gives you one screen showing every customer's plan and their live
-credit + cloud usage (your wholesale cost), with a period switcher. It's also
-where you set the host-side presentation kept off the Swarmz dashboard — SSO
-button label, credit terminology, whether to show AI/cloud spend to clients,
-support link — and where you set the API key once (the provisioning module
-reuses it automatically).
+**Admin: Reseller Console** — an activatable WHMCS *addon* module (System
+Settings → Addon Modules). Its Configure screen asks only for the API key (set
+once; the provisioning module reuses it) and the API Base URL. The console
+opens on a set-up checklist that checks the store's own data (key and
+connection, products with a plan, upgrade paths, an https System URL, the
+daily cron) until every required step is done; after that it opens on the
+Overview: every customer's plan and live credit + cloud usage (your
+wholesale cost), with a period switch. Its Settings page holds what customers
+see (editor button label, the name for credits, support link), the service
+panel's layout and colour, the pack checkout flow and the optional meter
+cron secret. The button label, the name for credits, the support link and the
+meter cron secret can be changed only by admins with WHMCS's *Configure
+Addon Modules* permission.
 
 ---
 
@@ -253,7 +259,9 @@ unzip it at your WHMCS root. It lays down two modules:
 - `<whmcs-root>/modules/servers/swarmz/` — the provisioning module (no
   activation step; selected per-product).
 - `<whmcs-root>/modules/addons/swarmz/` — the Reseller Console (activate it
-  under **Setup → Addon Modules**, then set your API key in its config).
+  under **System Settings → Addon Modules**, enter your API key under
+  Configure, then open **Addons → Swarmz Reseller Console** and follow its
+  set-up checklist).
 
 ### Updating an existing install
 
