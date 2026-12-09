@@ -5,6 +5,62 @@ All notable changes to this WHMCS module are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.29.0] - 2026-12-09
+
+### Changed
+- **The Reseller Console opens on a set-up checklist.** Until every required
+  step is done, the console's first page lists what the store still needs:
+  the API key and a working connection, a product with a plan, upgrade paths
+  between your plans, an https System URL, a recent run of the WHMCS daily
+  cron, and one copy of the module files. Each row is checked against the
+  store itself, says what is missing and links to the WHMCS page that fixes
+  it. The optional steps (prompt box, sign-up without checkout, credit
+  packs, your own wording) are listed below. Once the required steps are
+  done the console opens on the Overview, and the checklist stays under the
+  **Set-up** tab.
+- **One Settings page.** The addon's Configure screen (System Settings →
+  Addon Modules) now asks only for the API key and the API Base URL. The
+  editor button label, the name for credits, the support link, the service
+  panel's layout and colour, the credit pack checkout and the meter cron
+  secret are set on the console's new **Settings** page, which replaces the
+  Appearance page. Saved values are kept as they are; nothing needs to be
+  entered again, and saving the Configure screen leaves them alone.
+- **Who may change what stays the same.** The editor button label, the name
+  for credits, the support link and the meter cron secret were set on the
+  Configure screen until now, so on the Settings page only an admin whose
+  role has WHMCS's *Configure Addon Modules* permission can change them.
+  Other admins with access to the console see them read-only. The layout,
+  colour and checkout settings stay open to every console admin, as before.
+- **A support link has to be a web address.** A support link saved earlier
+  that does not start with https:// or http:// is no longer shown to
+  customers.
+- **A field that was not saved as typed says so.** On the Settings and
+  Prompt Box pages, a support or terms link that is not a web address, an
+  invalid colour code, a password length outside 6 to 64 and a plan with a
+  price ticked for sign-up without checkout each get a note next to the
+  field that says what was saved instead.
+- **Clearer messages from module commands.** When Create, Suspend,
+  Unsuspend, Terminate or Change Package fails for a common reason, WHMCS
+  now shows a plain sentence: the workspace was already ended, there is no
+  workspace yet, the API key was refused, too many requests, the plan is
+  unknown, or the platform could not be reached. Any other answer shows the
+  platform's own message, as before. The full answer stays in the Module
+  Log.
+- **Service page.** The Swarmz row shows one "Open workspace" button. A
+  suspended or ended service shows its state instead.
+- **Product Module Settings.** The tab asks only for the plan, with a short
+  explanation.
+- **Credit packs.** A custom amount that is not a whole number leaves the
+  add-on as it was and says why. Unlink asks for confirmation. Every add-on
+  that grants credits is listed on the main page, with one wording for the
+  billing cycle.
+- **Overview.** The period switch sits with the cost figures, apart from the
+  page buttons, and each customer row links to the service.
+- **Updates.** The page shows the installed version, the latest published
+  version and when it was last checked.
+- New look for the console: flat tabs, larger text and one main button per
+  form, in the WHMCS admin font.
+
 ## [1.28.0] - 2026-12-09
 
 ### Changed

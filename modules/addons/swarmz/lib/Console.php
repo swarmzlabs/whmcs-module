@@ -1,14 +1,22 @@
 <?php
 /**
- * Swarmz Reseller Console — admin dashboard renderer.
+ * Swarmz Reseller Console — the admin pages under Addons > Swarmz Reseller Console.
  *
- * Joins WHMCS's own service records (which customer, which product/plan, which
- * tenant) to ONE account-wide /platform-usage call (live credit + cloud
- * spend per workspace) and renders the result. The usage call returns
- * usage.by_workspace[] keyed by workspace_id, which is exactly the tenant_id
- * the provisioning module stores on each WHMCS service — so the join is a
- * straight map, and the whole table costs a single API round-trip regardless
- * of customer count.
+ * Pages (swarmz_action=…): the set-up checklist ("setup", the home page
+ * until every required step is done), the overview of customers, usage and
+ * cost ("overview", the home page afterwards), Prompt Box, Credit packs,
+ * Plans, Settings ("appearance" opens the same page), Updates, plus the
+ * "testconn" and "adminsso" actions.
+ *
+ * The overview joins WHMCS's own service records (which customer, which
+ * product, which workspace) to ONE account-wide /platform-usage call: the
+ * usage call returns usage.by_workspace[] keyed by workspace_id, which is the
+ * workspace id the provisioning module stores on each WHMCS service, so the
+ * whole table costs a single API round-trip regardless of customer count.
+ *
+ * Every form that changes something carries WHMCS's admin form token and is
+ * checked with check_token() before anything is saved (requireAdminToken).
+ * Every value printed is escaped (esc). The API key is never printed.
  *
  * @copyright Swarmz Labs Ltd.
  * @license MIT
@@ -33,10 +41,12 @@ if (is_file($swarmzServerLib . '/Api.php')) {
 }
 
 require_once __DIR__ . '/PromptBox.php';
+require_once __DIR__ . '/Settings.php';
+require_once __DIR__ . '/Setup.php';
 
 class Console
 {
-    /** Custom-field name the provisioning module writes the tenant id to. */
+    /** Custom-field name the provisioning module writes the workspace id to. */
     const CUSTOM_FIELD_TENANT_ID = 'Swarmz Tenant ID';
 
     /** @var array */
@@ -49,6 +59,10 @@ class Console
     private $baseUrl;
     /** @var bool */
     private $serverLibAvailable;
+    /** @var array|null the connection check of this request (memo) */
+    private $conn = null;
+    /** @var array|null old module copies the console could not remove (memo) */
+    private $leftovers = null;
 
     public function __construct(array $vars)
     {
@@ -69,136 +83,309 @@ class Console
 
         $out = $this->styles();
         $out .= '<div class="swarmz-console">';
-        $out .= '<div class="swz-head">'
-            . '<h2 class="swz-title">Swarmz Reseller Console</h2>'
-            . '<p class="swz-sub">Your customers, what they&rsquo;re using, and what it costs you.</p>'
-            . '</div>';
 
         if (!$this->serverLibAvailable) {
             $srvDir = __DIR__ . '/../../../servers/swarmz';
             if (is_dir($srvDir) && !is_file($srvDir . '/lib/Api.php')) {
                 // The folder is THERE but PHP cannot read into it (or the
-                // upload is partial). Almost always ownership/permissions
-                // after manual server surgery — say so instead of the
-                // misleading "not found".
+                // upload is partial). Almost always ownership/permissions.
                 return $out . $this->notice('warning',
-                    '<strong>The provisioning module exists but can&rsquo;t be read.</strong> '
-                    . '<code>modules/servers/swarmz/</code> is present, yet PHP cannot read '
+                    '<strong>The provisioning module is there but cannot be read.</strong> '
+                    . '<code>modules/servers/swarmz/</code> exists, yet PHP cannot read '
                     . '<code>lib/Api.php</code> inside it. That is almost always file ownership or '
                     . 'permissions: everything under the module folders must be owned by the user PHP runs as, '
-                    . 'directories <code>755</code>, files <code>644</code> &mdash; never world-writable. '
+                    . 'folders <code>755</code>, files <code>644</code>. '
                     . 'Run <code>namei -l &hellip;/modules/servers/swarmz/lib/Api.php</code>, fix the first entry '
-                    . 'that denies read, then reload. (A partial upload can also cause this &mdash; re-upload the release ZIP.)'
+                    . 'that denies reading, then reload. A partial upload can cause this too: upload the release ZIP again.'
                 ) . '</div>';
             }
             return $out . $this->notice('warning',
-                'The Swarmz <strong>provisioning (server) module</strong> was not found at '
-                . '<code>modules/servers/swarmz/</code>. Install it alongside this console &mdash; '
-                . 'the console reuses its API client and reads the tenant ids it stores on each service.'
+                'The Swarmz <strong>provisioning module</strong> was not found at '
+                . '<code>modules/servers/swarmz/</code>. Upload both module folders from the release ZIP: '
+                . 'the console uses its connection to Swarmz and the workspace ids it keeps on each service.'
             ) . '</div>';
         }
 
-        if ($this->apiKey === '') {
-            return $out . $this->notice('info',
-                'No API key set yet. Add your <code>sk_live_…</code> key under '
-                . '<strong>Addons &rarr; Swarmz Reseller Console &rarr; Configure &rarr; API Key</strong>, then reload this page.'
-            ) . '</div>';
-        }
-
-        // v1.25.0: WHMCS package upgrades gate the plan picker inside the
-        // customer's editor. A host who hasn't allowed any upgrade between
-        // their Swarmz products has customers seeing "contact us" instead of
-        // plans — say where the switch is. Dashboard only.
-        if ($action === '') {
-            $out .= $this->upgradesConfigNotice();
-        }
-        $out .= $this->workingDirsNotice();
-        $out .= $this->systemUrlNotice();
-
-        // Admin SSO launcher (v1.11.0) — "Open workspace" from the admin
-        // service tab. Mints a fresh platform-sso redirect server-side and
-        // 302s in a new tab, mirroring the client area's `launch` action
-        // (which admins can't use: sso.php?direct requires a CLIENT session,
-        // and AdminLink only renders on the Servers config page). The link
-        // carries the admin form token; without it the admin gets a
-        // one-click confirmation first.
-        // On success renderAdminSso() redirects + exits; returning here means
-        // failure, so render the error inside the console shell.
+        // Admin sign-in to a customer's workspace (v1.11.0), from the
+        // "Open workspace" button on the admin service page. On success
+        // renderAdminSso() redirects and exits; returning here means failure.
         if ($action === 'adminsso') {
-            return $out . $this->renderAdminSso() . '</div>';
+            return $out . $this->nav('') . $this->renderAdminSso() . '</div>';
         }
 
+        $flash = '';
         if ($action === 'testconn') {
-            $out .= $this->renderTestConnection($period);
+            $flash = $this->testConnectionNotice($period);
+            $action = '';
         }
-
-        // Dedicated "Plans" view — lists the account's named plans and their
-        // entitlements. A self-contained page (its own back link) so it doesn't
-        // need the usage round-trip the dashboard does.
-        if ($action === 'plans') {
-            $out .= $this->renderPlans();
-            $out .= '</div>';
-            return $out;
-        }
-
-        // Dedicated "Prompt Box" view — the embeddable storefront widget:
-        // snippet builder + live preview + recently captured prompts. Fully
-        // local (WHMCS DB only), no Swarmz API round-trip needed.
-        if ($action === 'promptbox') {
-            $out .= $this->renderPromptBox();
-            $out .= '</div>';
-            return $out;
-        }
-
-        // Dedicated "Update" view — in-admin module updater (v1.14.0):
-        // version check against the pinned GitHub repo, preflight, and a
-        // CSRF'd one-click install. See lib/Updater.php for the fail-closed
-        // security model.
-        if ($action === 'update') {
-            $out .= $this->renderUpdatePage();
-            $out .= '</div>';
-            return $out;
-        }
-
-        // Dedicated "Credit Packs" view — map WHMCS Product Addons to the
-        // Swarmz top-up credits they grant when paid. Fully local (mapping
-        // table + tbladdons); the grants themselves ride the InvoicePaid hook.
-        if ($action === 'creditpacks') {
-            $out .= $this->renderCreditPacks();
-            $out .= '</div>';
-            return $out;
-        }
-
-        // Dedicated "Appearance" view — the customer-panel theme, color
-        // scheme, and accent. Stored in tbladdonmodules (same rows the old
-        // module-settings fields used), so existing choices carry over.
         if ($action === 'appearance') {
-            $out .= $this->renderAppearance();
-            $out .= '</div>';
-            return $out;
+            $action = 'settings';
+        }
+        $pages = ['setup', 'overview', 'plans', 'promptbox', 'update', 'creditpacks', 'settings'];
+        if (!in_array($action, $pages, true)) {
+            $action = '';
+        }
+
+        // Home: the set-up checklist until every required step is done,
+        // the overview afterwards.
+        $setupRows = null;
+        if ($action === '' || $action === 'setup') {
+            $setupRows = $this->setupRows($period);
+            if ($action === '') {
+                $action = Setup::progress($setupRows)['complete'] ? 'overview' : 'setup';
+            }
+        }
+
+        $out .= $this->nav($action);
+        $out .= $this->workingDirsNotice();
+        $out .= $flash;
+
+        switch ($action) {
+            case 'setup':
+                $out .= $this->renderSetup($setupRows);
+                break;
+            case 'plans':
+                $out .= $this->renderPlans();
+                break;
+            case 'promptbox':
+                $out .= $this->renderPromptBox();
+                break;
+            case 'update':
+                $out .= $this->renderUpdatePage();
+                break;
+            case 'creditpacks':
+                $out .= $this->renderCreditPacks();
+                break;
+            case 'settings':
+                $out .= $this->renderSettings();
+                break;
+            default:
+                $out .= $this->renderOverview($period);
+        }
+        return $out . '</div>';
+    }
+
+    // -------------------------------------------------------------- frame
+
+    /** The console's page tabs: flat, underlined, one row. */
+    private function nav(string $active): string
+    {
+        $tabs = [
+            'setup'       => 'Set-up',
+            'overview'    => 'Overview',
+            'promptbox'   => 'Prompt Box',
+            'creditpacks' => 'Credit packs',
+            'plans'       => 'Plans',
+            'settings'    => 'Settings',
+            'update'      => 'Updates',
+        ];
+        $html = '';
+        foreach ($tabs as $key => $label) {
+            $on = $key === $active;
+            $html .= '<a class="swz-nav-tab' . ($on ? ' swz-on' : '') . '"' . ($on ? ' aria-current="page"' : '')
+                . ' href="' . $this->esc($this->link(['swarmz_action' => $key])) . '">' . $this->esc($label) . '</a>';
+        }
+        return '<nav class="swz-nav" aria-label="Reseller Console">' . $html . '</nav>';
+    }
+
+    /** A page heading: title, an optional tip, and actions on the right. */
+    private function pageHead(string $title, string $tipHtml = '', string $actionsHtml = ''): string
+    {
+        return '<div class="swz-head"><h2 class="swz-h1">' . $this->esc($title) . '</h2>'
+            . ($tipHtml !== '' ? $this->tip($tipHtml) : '')
+            . '<span class="swz-grow"></span>'
+            . ($actionsHtml !== '' ? '<div class="swz-head-actions">' . $actionsHtml . '</div>' : '')
+            . '</div>';
+    }
+
+    /** A section heading inside a page (no box of its own). */
+    private function sectionHead(string $title, string $tipHtml = '', string $actionHtml = '', string $id = ''): string
+    {
+        return '<div class="swz-sec-head"' . ($id !== '' ? ' id="' . $this->esc($id) . '"' : '') . '>'
+            . '<h3 class="swz-h2">' . $this->esc($title) . '</h3>'
+            . ($tipHtml !== '' ? $this->tip($tipHtml) : '')
+            . '<span class="swz-grow"></span>' . $actionHtml . '</div>';
+    }
+
+    /**
+     * A small "?" that shows its text on hover or keyboard focus. $html is
+     * trusted markup (callers escape dynamic text).
+     */
+    private function tip(string $html): string
+    {
+        return '<span class="swz-tip" tabindex="0"><span class="swz-tip-i" aria-hidden="true">?</span>'
+            . '<span class="swz-tip-t" role="tooltip">' . $html . '</span></span>';
+    }
+
+    // ---------------------------------------------------------- connection
+
+    /**
+     * The connection check of this request, run once: the account-wide
+     * usage call the overview needs anyway. ok=false with nokey=true when
+     * no API key is saved.
+     *
+     * @return array{ok:bool, nokey:bool, error:string, usage:?array}
+     */
+    private function connection(string $period): array
+    {
+        if ($this->conn !== null) {
+            return $this->conn;
+        }
+        if ($this->apiKey === '') {
+            return $this->conn = ['ok' => false, 'nokey' => true, 'error' => '', 'usage' => null];
+        }
+        try {
+            $usage = $this->fetchUsage($period);
+            return $this->conn = ['ok' => true, 'nokey' => false, 'error' => '', 'usage' => $usage];
+        } catch (\Throwable $e) {
+            return $this->conn = ['ok' => false, 'nokey' => false, 'error' => $this->connectionError($e), 'usage' => null];
+        }
+    }
+
+    /** Why the connection failed, in plain words (never the key). */
+    private function connectionError(\Throwable $e): string
+    {
+        if ($e instanceof \WHMCS\Module\Server\Swarmz\SwarmzApiException) {
+            $s = $e->getStatusCode();
+            if ($s === 401 || $s === 403) {
+                return 'the API key was refused';
+            }
+            if ($s === 429) {
+                return 'too many requests just now, try again in a minute';
+            }
+            if ($s >= 500) {
+                return 'the platform could not answer (error ' . $s . ')';
+            }
+        }
+        return $this->scrub($e->getMessage());
+    }
+
+    private function testConnectionNotice(string $period): string
+    {
+        $c = $this->connection($period);
+        if ($c['nokey']) {
+            return $this->notice('warning', 'There is no API key to test yet. '
+                . '<a href="configaddonmods.php#swarmz">Enter it in the addon settings</a>.');
+        }
+        if ($c['ok']) {
+            return $this->notice('success', '<strong>Connection works.</strong> The API key was accepted and Swarmz answered.');
+        }
+        return $this->notice('danger', '<strong>The connection failed:</strong> ' . $this->esc($c['error']) . '.');
+    }
+
+    // --------------------------------------------------------------- set-up
+
+    /** The checklist rows for this store, from its live data. */
+    private function setupRows(string $period): array
+    {
+        $c = $this->connection($period);
+        $facts = Setup::gather([
+            'modulelink'       => $this->modulelink,
+            'key_set'          => !$c['nokey'],
+            'connection'       => $c['nokey'] ? 'unchecked' : ($c['ok'] ? 'ok' : 'failed'),
+            'connection_error' => $c['error'],
+            'leftover_dirs'    => count($this->leftoverDirs()),
+        ]);
+        return Setup::rows($facts);
+    }
+
+    private function renderSetup(array $rows): string
+    {
+        $p = Setup::progress($rows);
+        $pct = $p['required'] > 0 ? (int) round(100 * $p['done'] / $p['required']) : 0;
+        $out = $this->pageHead('Set-up', 'Every row is checked against your store each time this page opens. '
+            . 'Finish the required steps and the console opens on the Overview instead.');
+        $out .= '<div class="swz-progress">'
+            . '<div class="swz-progress-text"><strong>' . (int) $p['done'] . ' of ' . (int) $p['required'] . '</strong> required steps done'
+            . ($p['complete'] ? ' &mdash; your store is ready to sell. <a href="' . $this->esc($this->link(['swarmz_action' => 'overview'])) . '">Go to the Overview</a>' : '')
+            . '</div>'
+            . '<div class="swz-bar" role="progressbar" aria-valuemin="0" aria-valuemax="' . (int) $p['required'] . '" aria-valuenow="' . (int) $p['done'] . '">'
+            . '<span style="width:' . $pct . '%"></span></div></div>';
+
+        $required = '';
+        $optional = '';
+        $n = 0;
+        foreach ($rows as $r) {
+            if (!empty($r['required']) || $r['state'] === Setup::NOT_NEEDED && in_array($r['key'], ['upgrades'], true)) {
+                $n++;
+                $required .= $this->setupRow($r, $n);
+            } else {
+                $optional .= $this->setupRow($r, 0);
+            }
+        }
+        $out .= $this->sectionHead('Required');
+        $out .= '<div class="swz-card swz-steps">' . $required . '</div>';
+        $out .= $this->sectionHead('Optional', 'Not needed to sell, but each one makes the product easier to buy or to brand.');
+        $out .= '<div class="swz-card swz-steps">' . $optional . '</div>';
+        return $out;
+    }
+
+    /** One checklist row. Help and status are trusted HTML from Setup::rows(). */
+    private function setupRow(array $r, int $number): string
+    {
+        $labels = [
+            Setup::DONE       => 'Done',
+            Setup::TODO       => 'To do',
+            Setup::OPTIONAL   => 'Optional',
+            Setup::NOT_NEEDED => 'Not needed',
+        ];
+        $state = isset($labels[$r['state']]) ? $r['state'] : Setup::TODO;
+        $mark = $state === Setup::DONE
+            ? '<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="currentColor"/><path d="M6 10.4l2.6 2.6L14 7.6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+            : '<span class="swz-step-num">' . ($number > 0 ? (int) $number : '') . '</span>';
+        $b = $r['button'];
+        $btn = '<a class="swz-btn' . (!empty($b['primary']) ? ' swz-btn-primary' : '') . '" href="' . $this->esc($b['href']) . '">'
+            . $this->esc($b['label']) . '</a>';
+        return '<div class="swz-step swz-step-' . $state . '" id="step-' . $this->esc($r['key']) . '">'
+            . '<div class="swz-step-mark">' . $mark . '</div>'
+            . '<div class="swz-step-body">'
+            . '<div class="swz-step-title">' . $this->esc($r['title'])
+            . ' <span class="swz-state swz-state-' . $state . '">' . $labels[$state] . '</span></div>'
+            . '<p class="swz-step-help">' . $r['help'] . '</p>'
+            . '<p class="swz-step-status">' . $r['status'] . '</p>'
+            . '</div>'
+            . '<div class="swz-step-act">' . $btn . '</div>'
+            . '</div>';
+    }
+
+    // ------------------------------------------------------------- overview
+
+    private function renderOverview(string $period): string
+    {
+        $c = $this->connection($period);
+        $setup = Setup::progress($this->setupRows($period));
+        $setupLine = $setup['complete']
+            ? '<p class="swz-setup-line"><span class="swz-dot swz-dot-ok"></span>Set-up complete. '
+                . '<a href="' . $this->esc($this->link(['swarmz_action' => 'setup'])) . '">View the checklist</a></p>'
+            : '<p class="swz-setup-line"><span class="swz-dot swz-dot-warn"></span>Set-up: ' . (int) $setup['done'] . ' of '
+                . (int) $setup['required'] . ' required steps done. '
+                . '<a href="' . $this->esc($this->link(['swarmz_action' => 'setup'])) . '">Continue set-up</a></p>';
+
+        $out = $this->pageHead('Overview', 'Your customers, what they are using, and what it costs you.',
+            '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'overview', 'period' => $period])) . '">Refresh</a>');
+        $out .= $setupLine;
+
+        if ($c['nokey']) {
+            return $out . $this->notice('info', 'Connect to Swarmz first: enter your API key in the '
+                . '<a href="configaddonmods.php#swarmz">addon settings</a>. Usage and costs show here once it works.');
+        }
+        if (!$c['ok']) {
+            return $out . $this->notice('danger', '<strong>Usage could not be loaded from Swarmz:</strong> '
+                . $this->esc($c['error']) . '. <a href="' . $this->esc($this->link(['swarmz_action' => 'testconn'])) . '">Test the connection</a>');
         }
 
         try {
             $services = $this->gatherServices();
-            $usage = $this->fetchUsage($period);
         } catch (\Throwable $e) {
-            $out .= $this->renderToolbar($period);
-            $out .= $this->notice('danger',
-                'Could not load usage from the Swarmz API: <code>' . $this->esc($this->scrub($e->getMessage())) . '</code>'
-            );
-            return $out . '</div>';
+            $services = [];
         }
-
-        // Consolidated billing summary (purchased vs consumed, rollover/balance,
-        // cloud spend vs cap). Best-effort + auth-aware: see fetchBillingSummary.
+        $usage = $c['usage'];
         $billing = $this->fetchBillingSummary();
 
-        $out .= $this->renderToolbar($period);
         $out .= $this->renderUpdateBanner();
-        $out .= $this->renderSummary($services, $usage, $period);
-        $out .= $this->renderBillingSummary($billing, $usage, $services);
+        $out .= $this->renderSummary($services, $usage);
+        $out .= $this->renderBillingSummary($billing, $usage, $services, $period);
         $out .= $this->renderTable($services, $usage);
-        $out .= '</div>';
         return $out;
     }
 
@@ -413,39 +600,6 @@ class Console
 
     // ------------------------------------------------------------- render
 
-    private function renderToolbar(string $period): string
-    {
-        $periods = [
-            'current_month' => 'This month',
-            'last_month'    => 'Last month',
-            'ytd'           => 'Year to date',
-        ];
-        $btns = '';
-        foreach ($periods as $key => $label) {
-            $active = $key === $period ? ' swz-tab-active' : '';
-            $btns .= '<a class="swz-tab' . $active . '" href="' . $this->esc($this->link(['period' => $key])) . '">' . $this->esc($label) . '</a>';
-        }
-        $refresh = '<a class="swz-btn" href="' . $this->esc($this->link(['period' => $period])) . '">&#x21bb; Refresh</a>';
-        $plans = '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'plans'])) . '">Plans</a>';
-        $packs = '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'creditpacks'])) . '">Credit Packs</a>';
-        $appearance = '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'appearance'])) . '">Appearance</a>';
-        $promptBox = '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '">Prompt Box</a>';
-        $updates = '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'update'])) . '">Updates</a>';
-        $test = '<a class="swz-btn" href="' . $this->esc($this->link(['period' => $period, 'swarmz_action' => 'testconn'])) . '">Test connection</a>';
-
-        return '<div class="swz-toolbar"><div class="swz-tabs">' . $btns . '</div><div class="swz-actions">' . $plans . $packs . $appearance . $promptBox . $updates . $refresh . $test . '</div></div>';
-    }
-
-    private function renderTestConnection(string $period): string
-    {
-        try {
-            $this->fetchUsage($period);
-            return $this->notice('success', 'Connection OK &mdash; your API key is valid and the Swarmz API is reachable.');
-        } catch (\Throwable $e) {
-            return $this->notice('danger', 'Connection failed: <code>' . $this->esc($this->scrub($e->getMessage())) . '</code>');
-        }
-    }
-
     /**
      * Render the "Plans" view — the account's named plans (from the new
      * key-authed platform-plans endpoint) as a table of their entitlements, so
@@ -458,14 +612,16 @@ class Console
      */
     private function renderPlans(): string
     {
-        $back = '<div class="swz-toolbar"><div class="swz-tabs"></div><div class="swz-actions">'
-            . '<a class="swz-btn" href="' . $this->esc($this->link([])) . '">&larr; Back to dashboard</a>'
-            . '</div></div>';
-        $title = '<h3 class="swz-section-title">Named plans</h3>';
-        $intro = '<p class="swz-lede">Each plan bundles a full set of '
-            . 'entitlements behind a stable <code>code</code>. Select a plan in a '
-            . 'product&rsquo;s <strong>&ldquo;Plan&rdquo;</strong> module config option to provision by name '
-            . '&mdash; the entitlements are resolved server-side from the plan.</p>';
+        $back = '';
+        $title = $this->pageHead('Plans',
+            'The plans in your Swarmz account. Choose one on each WHMCS product&rsquo;s Module Settings tab; '
+            . 'the plan decides the credits and limits the customer gets.',
+            '<a class="swz-btn" href="configproducts.php">Open products</a>');
+        $intro = '';
+        if ($this->apiKey === '') {
+            return $title . $this->notice('info', 'Connect to Swarmz first: enter your API key in the '
+                . '<a href="configaddonmods.php#swarmz">addon settings</a>. Your plans show here once it works.');
+        }
 
         $plans = [];
         try {
@@ -474,24 +630,22 @@ class Console
             $plans = $api->listPlans();
         } catch (\WHMCS\Module\Server\Swarmz\SwarmzApiException $e) {
             $code = $e->getStatusCode();
-            $why = ($code === 404)
-                ? 'the <code>platform-plans</code> endpoint isn&rsquo;t deployed on your Swarmz API yet'
-                : ('the API returned <code>' . $this->esc($this->scrub($e->getMessage())) . '</code>');
+            $why = ($code === 401 || $code === 403) ? 'the API key was refused'
+                : ($code === 404 ? 'your Swarmz account cannot list plans yet'
+                : 'Swarmz answered: ' . $this->esc($this->scrub($e->getMessage())));
             return $back . $title . $this->notice('warning',
-                'No named plans could be loaded &mdash; ' . $why . '. Provisioning requires a '
-                . 'plan, so define your plans in the Swarmz admin area and ensure the endpoint '
-                . 'is deployed, then select one on each product&rsquo;s Module Settings tab.'
+                'The plans could not be loaded: ' . $why . '. Every product needs a plan before it can set up a workspace.'
             );
         } catch (\Throwable $e) {
             return $back . $title . $this->notice('danger',
-                'Could not load plans: <code>' . $this->esc($this->scrub($e->getMessage())) . '</code>'
+                'The plans could not be loaded: ' . $this->esc($this->scrub($e->getMessage()))
             );
         }
 
         if (empty($plans)) {
             return $back . $title . $intro . $this->notice('info',
-                'Your account has no named plans defined yet. Define them in your Swarmz admin area '
-                . '&mdash; a plan must be selected on each product before it can provision.'
+                'Your Swarmz account has no plans yet. Create them in your Swarmz partner dashboard; '
+                . 'every product needs one before it can set up a workspace.'
             );
         }
 
@@ -518,7 +672,7 @@ class Console
                 . '</tr>';
         }
 
-        $table = '<div class="swz-tablewrap"><table class="swz-table">'
+        $table = '<div class="swz-card swz-tablewrap"><table class="swz-table">'
             . '<thead><tr>'
             . '<th>Plan</th><th>Code</th>'
             . '<th class="swz-num">Monthly credits</th><th class="swz-num">Free</th>'
@@ -526,143 +680,118 @@ class Console
             . '<th class="swz-num">Monthly cap</th><th class="swz-num">Rollover</th>'
             . '<th class="swz-num">Projects</th><th class="swz-num">Published</th>'
             . '<th class="swz-num">Domains</th><th>Compute</th>'
-            . '<th class="swz-num">Cloud cap</th><th class="swz-num">Price</th>'
+            . '<th class="swz-num">Cloud limit</th><th class="swz-num">Your cost</th>'
             . '</tr></thead><tbody>' . $rows . '</tbody></table></div>'
-            . '<p class="swz-muted" style="margin-top:10px;">Limits: &ldquo;&infin;&rdquo; = unlimited. '
-            . 'Price is your wholesale plan price from Swarmz; set your retail price in WHMCS product pricing.</p>';
+            . '<p class="swz-foot">&infin; means no limit. &ldquo;Your cost&rdquo; is what Swarmz charges you for the plan; '
+            . 'your own price is set on the product&rsquo;s Pricing tab in WHMCS.</p>';
 
         return $back . $title . $intro . $table;
     }
 
-    /** Format a numeric plan field; null/blank → "—". */
-    /**
-     * "Prompt Box" view — everything a host needs to put a prompt box on
-     * their storefront: a snippet builder (live-updating embed code + inline
-     * preview), how-it-works copy, and the recently captured prompts with
-     * their journey (captured → in cart → provisioned).
-     */
     private function renderPromptBox(): string
     {
-        $back = '<div class="swz-toolbar"><div class="swz-tabs"></div><div class="swz-actions">'
-            . '<a class="swz-btn" href="' . $this->esc($this->link([])) . '">&larr; Back to dashboard</a>'
-            . '</div></div>';
-
         $systemUrl = rtrim(PromptBox::systemUrl(), '/');
         $jsUrl = $systemUrl . '/modules/addons/swarmz/promptbox.php?a=js';
 
-        $out = $back;
-        $out .= '<h3 class="swz-section-title">Prompt Box &mdash; capture the first prompt on your site</h3>';
-        $out .= '<p class="swz-lede">Paste one <code>&lt;script&gt;</code> tag '
-            . 'on any page (plain HTML, WordPress, any builder). Visitors type the app they want, pick a plan, and land '
-            . 'in your WHMCS cart &mdash; the prompt rides along automatically. When the order provisions, their workspace '
-            . 'opens on their very first login with that app <strong>already building</strong>.</p>';
-
-        $out .= $this->renderExpressSignupCard();
-        $out .= $this->renderExistingCustomersCard();
+        $out = $this->pageHead('Prompt Box',
+            'Visitors describe the site they want, pick a plan, and land in your WHMCS cart with their words attached. '
+            . 'When the order is set up, the editor starts building it on their first visit.');
 
         $products = PromptBox::swarmzProducts();
         $visible = array_values(array_filter($products, function ($p) {
             return empty($p['hidden']);
         }));
+
+        // ---- Embed code (built in the browser; nothing is stored) ----
+        $out .= $this->sectionHead('Embed code', 'Paste one script tag on any page of your website: plain HTML, WordPress or any site builder.');
         if (empty($products)) {
             $out .= $this->notice('warning',
-                'No products use the Swarmz provisioning module yet. Create a product (Products/Services), set its '
-                . 'Module to <strong>Swarmz</strong> and pick a plan, then come back here to generate your embed code.'
-            );
-            return $out;
+                'No product uses the Swarmz module yet. Create one under System Settings &rarr; Products/Services, '
+                . 'set its module to Swarmz and choose a plan, then come back here for the code.');
+        } elseif ($systemUrl === '') {
+            $out .= $this->notice('warning',
+                'WHMCS has no System URL, so the code has no address to load from. Set it under System Settings &rarr; '
+                . 'General Settings &rarr; WHMCS System URL (an https address).');
+        } else {
+            $pool = !empty($visible) ? $visible : $products;
+            $productOptions = '';
+            foreach ($pool as $p) {
+                $productOptions .= '<option value="' . (int) $p['pid'] . '" data-name="' . $this->esc($p['name']) . '">'
+                    . $this->esc($p['name']) . '</option>';
+            }
+            $out .= '<div class="swz-card swz-builder">'
+                . '<div class="swz-builder-form">'
+                . $this->field('Product', '<select id="swzpb-pid" class="swz-input">' . $productOptions . '</select>',
+                    'The plan the box orders.')
+                . $this->field('Button text', '<input id="swzpb-button" class="swz-input" type="text" value="Start building">')
+                . $this->field('Text in the empty box', '<input id="swzpb-placeholder" class="swz-input" type="text" value="Describe the site you want to build&hellip;">')
+                . $this->field('Colours', '<select id="swzpb-theme" class="swz-input">'
+                    . '<option value="auto">Follow the visitor&rsquo;s device</option><option value="light">Light</option><option value="dark">Dark</option>'
+                    . '</select>')
+                . $this->field('Accent colour', '<input id="swzpb-accent" class="swz-input swz-color" type="color" value="#4f46e5">')
+                . '</div>'
+                . '<div class="swz-builder-out">'
+                . '<div class="swz-label">Code</div>'
+                . '<pre id="swzpb-snippet" class="swz-code"></pre>'
+                . '<div class="swz-actions-row"><button type="button" class="swz-btn swz-btn-primary" id="swzpb-copy">Copy code</button>'
+                . '<span id="swzpb-copied" class="swz-ok-text" role="status" style="display:none;">Copied</span>'
+                . $this->tip('To offer several plans in the box, add a <code>data-plans</code> attribute: the comment at the top '
+                    . 'of the code shows the format. Each entry names one of your products, with the label and price text to show.')
+                . '</div>'
+                . '<div class="swz-label" style="margin-top:18px;">Preview ' . $this->tip('This is the real box. Sending it here really adds the plan to a cart.') . '</div>'
+                . '<div id="swzpb-preview" class="swz-preview"></div>'
+                . '</div>'
+                . '</div>';
+
+            // Builder JS: rebuild the code + preview on any change.
+            $jsUrlJson = json_encode($jsUrl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+            $out .= '<script>(function(){'
+                . 'var jsUrl=' . $jsUrlJson . ';'
+                . 'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");}'
+                . 'function plain(s){return String(s||"").replace(/[\\\\"<>\']/g,"");}'
+                . 'function read(){var sel=document.getElementById("swzpb-pid");var o=sel.options[sel.selectedIndex];return {'
+                . 'pid:sel.value,name:o?o.getAttribute("data-name"):"",'
+                . 'button:document.getElementById("swzpb-button").value,'
+                . 'placeholder:document.getElementById("swzpb-placeholder").value,'
+                . 'theme:document.getElementById("swzpb-theme").value,'
+                . 'accent:document.getElementById("swzpb-accent").value};}'
+                . 'function snippet(c){return "<!-- Prompt Box: paste where the box should appear. -->\n"'
+                . '+"<!-- Several plans? Add: data-plans=\'[{\\"pid\\":"+c.pid+",\\"label\\":\\""+plain(c.name)+"\\",\\"price\\":\\"your price\\"}]\' -->\n"'
+                . '+"<script src=\""+jsUrl+"\"\n"'
+                . '+"        data-pid=\""+c.pid+"\"\n"'
+                . '+"        data-button=\""+esc(c.button)+"\"\n"'
+                . '+"        data-placeholder=\""+esc(c.placeholder)+"\"\n"'
+                . '+"        data-theme=\""+c.theme+"\"\n"'
+                . '+"        data-accent=\""+c.accent+"\"\n"'
+                . '+"        async><\/script>";}'
+                . 'function render(){var c=read();'
+                . 'document.getElementById("swzpb-snippet").textContent=snippet(c);'
+                . 'var pv=document.getElementById("swzpb-preview");pv.innerHTML="";'
+                . 'var s=document.createElement("script");s.src=jsUrl+"&_="+Date.now();'
+                . 's.setAttribute("data-pid",c.pid);s.setAttribute("data-button",c.button);'
+                . 's.setAttribute("data-placeholder",c.placeholder);s.setAttribute("data-theme",c.theme);'
+                . 's.setAttribute("data-accent",c.accent);s.setAttribute("data-target","#swzpb-preview");s.async=true;'
+                . 'pv.appendChild(s);}'
+                . '["swzpb-pid","swzpb-button","swzpb-placeholder","swzpb-theme","swzpb-accent"].forEach(function(id){'
+                . 'document.getElementById(id).addEventListener("change",render);'
+                . 'document.getElementById(id).addEventListener("input",render);});'
+                . 'document.getElementById("swzpb-copy").addEventListener("click",function(ev){ev.preventDefault();'
+                . 'var t=document.getElementById("swzpb-snippet").textContent;'
+                . 'if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t);}'
+                . 'else{var ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand("copy");document.body.removeChild(ta);}'
+                . 'var ok=document.getElementById("swzpb-copied");ok.style.display="inline";setTimeout(function(){ok.style.display="none";},1600);});'
+                . 'render();'
+                . '})();</script>';
         }
-        $pool = !empty($visible) ? $visible : $products;
 
-        // ---- Snippet builder (pure client-side JS; nothing stored) ----
-        $productOptions = '';
-        foreach ($pool as $p) {
-            $productOptions .= '<option value="' . (int) $p['pid'] . '">'
-                . $this->esc($p['name']) . ' [#' . (int) $p['pid'] . ']</option>';
-        }
-
-        $out .= '<div class="swz-cards" style="grid-template-columns:1fr;max-width:860px;">';
-        $out .= '<div class="swz-card">';
-        $out .= '<div class="swz-strong" style="margin-bottom:10px;">1 &middot; Configure</div>';
-        $out .= '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">'
-            . '<label style="font-size:12px;color:#6b7280;">Product<br>'
-            . '<select id="swzpb-pid" style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;">'
-            . $productOptions . '</select></label>'
-            . '<label style="font-size:12px;color:#6b7280;">Button label<br>'
-            . '<input id="swzpb-button" type="text" value="Start building" style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;"></label>'
-            . '<label style="font-size:12px;color:#6b7280;">Placeholder<br>'
-            . '<input id="swzpb-placeholder" type="text" value="Describe the app you want to build&hellip;" style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;"></label>'
-            . '<label style="font-size:12px;color:#6b7280;">Theme<br>'
-            . '<select id="swzpb-theme" style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;">'
-            . '<option value="auto">Auto (match visitor)</option><option value="light">Light</option><option value="dark">Dark</option>'
-            . '</select></label>'
-            . '<label style="font-size:12px;color:#6b7280;">Accent color<br>'
-            . '<input id="swzpb-accent" type="color" value="#4f46e5" style="width:100%;margin-top:4px;padding:2px;border:1px solid #d1d5db;border-radius:6px;height:34px;"></label>'
-            . '</div>';
-        $out .= '<p class="swz-muted" style="margin:10px 0 0;">Optional: offer several plans inline by adding a '
-            . '<code>data-plans</code> attribute &mdash; see the snippet comment. Each entry maps a label (and display '
-            . 'price) to one of your WHMCS product ids.</p>';
-        $out .= '</div>';
-
-        $out .= '<div class="swz-card">';
-        $out .= '<div class="swz-strong" style="margin-bottom:10px;">2 &middot; Copy the embed code</div>';
-        $out .= '<pre id="swzpb-snippet" style="background:#111827;color:#e5e7eb;padding:14px;border-radius:8px;font-size:12px;'
-            . 'line-height:1.6;overflow-x:auto;white-space:pre-wrap;word-break:break-all;margin:0;"></pre>';
-        $out .= '<div style="margin-top:10px;"><a class="swz-btn" href="#" id="swzpb-copy">Copy to clipboard</a> '
-            . '<span id="swzpb-copied" class="swz-muted" style="display:none;">Copied &check;</span></div>';
-        $out .= '</div>';
-
-        $out .= '<div class="swz-card">';
-        $out .= '<div class="swz-strong" style="margin-bottom:10px;">3 &middot; Preview</div>';
-        $out .= '<p class="swz-muted" style="margin:0 0 10px;">Live &mdash; exactly what your visitors will see. '
-            . 'Submitting here really adds to the cart.</p>';
-        $out .= '<div id="swzpb-preview"></div>';
-        $out .= '</div>';
-        $out .= '</div>';
-
-        // Builder JS: rebuild the snippet text + preview on any input change.
-        $jsUrlJson = json_encode($jsUrl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-        $out .= '<script>(function(){'
-            . 'var jsUrl=' . $jsUrlJson . ';'
-            . 'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");}'
-            . 'function read(){return {'
-            . 'pid:document.getElementById("swzpb-pid").value,'
-            . 'button:document.getElementById("swzpb-button").value,'
-            . 'placeholder:document.getElementById("swzpb-placeholder").value,'
-            . 'theme:document.getElementById("swzpb-theme").value,'
-            . 'accent:document.getElementById("swzpb-accent").value};}'
-            . 'function snippet(c){return "<!-- Prompt Box — paste where the box should appear. -->\n"'
-            . '+"<!-- Multiple plans? add: data-plans=\'[{\\"pid\\":"+c.pid+",\\"label\\":\\"Starter\\",\\"price\\":\\"$9/mo\\"}]\' -->\n"'
-            . '+"<script src=\""+jsUrl+"\"\n"'
-            . '+"        data-pid=\""+c.pid+"\"\n"'
-            . '+"        data-button=\""+esc(c.button)+"\"\n"'
-            . '+"        data-placeholder=\""+esc(c.placeholder)+"\"\n"'
-            . '+"        data-theme=\""+c.theme+"\"\n"'
-            . '+"        data-accent=\""+c.accent+"\"\n"'
-            . '+"        async><\/script>";}'
-            . 'function render(){var c=read();'
-            . 'document.getElementById("swzpb-snippet").textContent=snippet(c);'
-            . 'var pv=document.getElementById("swzpb-preview");pv.innerHTML="";'
-            . 'var s=document.createElement("script");s.src=jsUrl+"&_="+Date.now();'
-            . 's.setAttribute("data-pid",c.pid);s.setAttribute("data-button",c.button);'
-            . 's.setAttribute("data-placeholder",c.placeholder);s.setAttribute("data-theme",c.theme);'
-            . 's.setAttribute("data-accent",c.accent);s.setAttribute("data-target","#swzpb-preview");s.async=true;'
-            . 'pv.appendChild(s);}'
-            . '["swzpb-pid","swzpb-button","swzpb-placeholder","swzpb-theme","swzpb-accent"].forEach(function(id){'
-            . 'document.getElementById(id).addEventListener("change",render);'
-            . 'document.getElementById(id).addEventListener("input",render);});'
-            . 'document.getElementById("swzpb-copy").addEventListener("click",function(ev){ev.preventDefault();'
-            . 'var t=document.getElementById("swzpb-snippet").textContent;'
-            . 'if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t);}'
-            . 'else{var ta=document.createElement("textarea");ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand("copy");document.body.removeChild(ta);}'
-            . 'var ok=document.getElementById("swzpb-copied");ok.style.display="inline";setTimeout(function(){ok.style.display="none";},1600);});'
-            . 'render();'
-            . '})();</script>';
+        $out .= $this->renderExpressSignupCard();
+        $out .= $this->renderExistingCustomersCard();
 
         // ---- Recently captured prompts ----
-        $out .= '<h3 class="swz-section-title">Recently captured prompts</h3>';
+        $out .= $this->sectionHead('Recent prompts', 'The last 20 prompts sent from the box, and how far each one got.');
         $intents = PromptBox::recentIntents(20);
         if (empty($intents)) {
-            $out .= '<p class="swz-muted">None yet &mdash; embed the widget and the prompts your visitors submit will show up here.</p>';
+            $out .= '<p class="swz-p">None yet. Prompts your visitors send show here.</p>';
         } else {
             $productNames = [];
             foreach ($products as $p) {
@@ -677,25 +806,25 @@ class Console
                     $excerpt = substr($prompt, 0, 90) . (strlen($prompt) > 90 ? '…' : '');
                 }
                 if (!empty($it->used_at)) {
-                    $status = '<span class="swz-badge swz-badge-ok">Provisioned</span>';
+                    $status = '<span class="swz-badge swz-badge-ok">Building</span>';
                 } elseif (!empty($it->service_id)) {
                     $status = '<span class="swz-badge swz-badge-warn">Ordered</span>';
                 } else {
-                    $status = '<span class="swz-badge swz-badge-neutral">Captured</span>';
+                    $status = '<span class="swz-badge swz-badge-neutral">Sent</span>';
                 }
                 $service = !empty($it->service_id)
                     ? '<a href="clientsservices.php?id=' . (int) $it->service_id . '">#' . (int) $it->service_id . '</a>'
-                    : '<span class="swz-muted">&mdash;</span>';
+                    : '&mdash;';
                 $rows .= '<tr>'
-                    . '<td>' . $this->esc((string) $it->created_at) . '</td>'
+                    . '<td class="swz-nowrap">' . $this->esc((string) $it->created_at) . '</td>'
                     . '<td>' . $this->esc($productNames[(int) $it->pid] ?? ('#' . (int) $it->pid)) . '</td>'
                     . '<td>' . $this->esc($excerpt) . '</td>'
                     . '<td>' . $status . '</td>'
                     . '<td>' . $service . '</td>'
                     . '</tr>';
             }
-            $out .= '<div class="swz-tablewrap"><table class="swz-table"><thead><tr>'
-                . '<th>Captured</th><th>Product</th><th>Prompt</th><th>Status</th><th>Service</th>'
+            $out .= '<div class="swz-card swz-tablewrap"><table class="swz-table"><thead><tr>'
+                . '<th>Sent</th><th>Product</th><th>Prompt</th><th>State</th><th>Service</th>'
                 . '</tr></thead><tbody>' . $rows . '</tbody></table></div>';
         }
 
@@ -706,12 +835,11 @@ class Console
     }
 
     /**
-     * "Existing customers" card (v1.26.0) — what happens to a storefront
-     * prompt when the visitor already has an account: which of their
-     * workspaces it builds in (policy), what a customer with no usable
-     * workspace is set up on (Starter Product), and whether a classic-cart
-     * order that provisions instantly opens the editor from the
-     * order-complete page. Same save pattern as the express card.
+     * Customers who already have an account (v1.26.0): which of their
+     * workspaces a storefront prompt is offered for first, what a customer
+     * with no usable workspace is set up on (Starter Product), and whether a
+     * classic-cart order that is set up at once opens the editor from the
+     * order-complete page.
      */
     private function renderExistingCustomersCard(): string
     {
@@ -728,15 +856,15 @@ class Console
             if (!in_array($policyIn, \WHMCS\Module\Server\Swarmz\Helpers::EXISTING_CUSTOMER_POLICIES, true)) {
                 $policyIn = 'recent';
             }
-            // Only a swarmz-module product may be the starter; anything else
-            // (or "Send to cart") stores '' = none.
+            // Only a product of this module may be the starter; anything
+            // else (or "send them to the cart") stores '' = none.
             $starterIn = filter_var($_POST['swz_ec_starter'] ?? '', FILTER_VALIDATE_INT);
             $starterIn = ($starterIn !== false && in_array((int) $starterIn, $productIds, true)) ? (string) (int) $starterIn : '';
             $openIn = !empty($_POST['swz_ec_open_after_checkout']) ? 'on' : 'off';
             $this->saveAddonSetting('Existing Customer Workspace', $policyIn);
             $this->saveAddonSetting('Starter Product', $starterIn);
             $this->saveAddonSetting('Open Editor After Checkout', $openIn);
-            $saved = $this->notice('success', 'Saved. Applies to the next customer who signs in with a prompt.');
+            $saved = $this->notice('success', 'Saved. It applies to the next customer who signs in with a prompt.');
         }
 
         $policy = \WHMCS\Module\Server\Swarmz\Helpers::existingCustomerPolicy();
@@ -745,64 +873,64 @@ class Console
         $token = $this->adminFormToken();
 
         $policies = [
-            'recent' => ['Most recently opened', 'The workspace the customer last launched into the editor. New installs: launches are recorded from this version on; never-opened workspaces fall back to the newest. Recommended.'],
-            'newest' => ['Newest workspace', 'The most recently ordered active workspace.'],
-            'oldest' => ['Oldest workspace', 'The customer&rsquo;s longest-standing active workspace.'],
-            'ask'    => ['No preference', 'List their workspaces most recently opened first, with no pick of yours.'],
+            'recent' => ['The one they opened last', 'Recommended. Workspaces never opened since this version count by age, newest first.'],
+            'newest' => ['The newest one', 'The workspace ordered most recently.'],
+            'oldest' => ['The oldest one', 'The workspace they have had longest.'],
+            'ask'    => ['None: let them pick', 'Their workspaces are listed, last opened first.'],
         ];
         $policyOptions = '';
         foreach ($policies as $key => $info) {
-            $policyOptions .= '<label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer;margin:0 0 8px;">'
-                . '<input type="radio" name="swz_ec_policy" value="' . $this->esc($key) . '" style="margin-top:3px;"' . ($key === $policy ? ' checked' : '') . ' />'
-                . '<span><strong>' . $info[0] . '</strong><br><span class="swz-muted">' . $info[1] . '</span></span>'
+            $policyOptions .= '<label class="swz-check">'
+                . '<input type="radio" name="swz_ec_policy" value="' . $this->esc($key) . '"' . ($key === $policy ? ' checked' : '') . ' />'
+                . '<span><strong>' . $this->esc($info[0]) . '</strong> ' . $this->tip($this->esc($info[1])) . '</span>'
                 . '</label>';
         }
 
-        $starterOptions = '<option value=""' . ($starter <= 0 ? ' selected' : '') . '>Send to cart (no starter product)</option>';
+        $starterOptions = '<option value=""' . ($starter <= 0 ? ' selected' : '') . '>None: send them to the cart</option>';
         foreach ($products as $p) {
             $pid = (int) $p['pid'];
             $starterOptions .= '<option value="' . $pid . '"' . ($pid === $starter ? ' selected' : '') . '>'
-                . $this->esc($p['name']) . ' [#' . $pid . ']' . (!empty($p['hidden']) ? ' (hidden)' : '') . '</option>';
+                . $this->esc($p['name']) . (!empty($p['hidden']) ? ' (hidden)' : '') . '</option>';
         }
 
-        $out = '<div class="swz-section"><h3 class="swz-section-title">Existing customers</h3>';
-        $out .= '<p class="swz-section-sub">When a visitor who already has an account types a prompt, the widget sends them to '
-            . 'log in <strong>with the prompt</strong>. After login they see the prompt on a small page listing their workspaces, '
-            . 'with a &ldquo;Build it here&rdquo; button each and &ldquo;Start a new workspace&rdquo; &mdash; one click and it is building. '
-            . 'The prompt is never lost in the client area.</p>';
+        $out = $this->sectionHead('Customers who already have an account',
+            'A visitor with an account is asked to sign in, prompt kept. Then they see the prompt on a short page that lists '
+            . 'their workspaces, each with a &ldquo;Build it here&rdquo; button, plus &ldquo;Start a new workspace&rdquo;.',
+            '', 'existing');
         $out .= $saved;
-        $out .= '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '">'
+        $out .= '<form method="post" class="swz-card swz-form" action="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '#existing">'
             . $token
             . '<input type="hidden" name="swz_ec_save" value="1" />'
-            . '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px 34px;max-width:860px;">'
-            . '<div><div class="swz-strong" style="margin-bottom:8px;">Which workspace is offered first?</div>' . $policyOptions
-            . '<p class="swz-muted" style="margin:4px 0 0;">Workspaces with no credits left are left off the list (when the customer has 2&ndash;5).</p></div>'
-            . '<div><label style="display:block;font-size:12px;color:#6b7280;">Starter product &mdash; for customers with no active workspace<br>'
-            . '<select name="swz_ec_starter" style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;">' . $starterOptions . '</select></label>'
-            . '<p class="swz-muted" style="margin:6px 0 14px;">A <strong>free</strong> starter is offered as &ldquo;Start a new workspace&rdquo;: one click orders and activates it, the prompt attached, and the editor opens. '
-            . 'A paid starter &mdash; or &ldquo;Send to cart&rdquo; &mdash; lands them in the cart with the product preselected and the prompt riding along (the plan they picked in the widget when no starter is set).</p>'
-            . '<label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer;">'
-            . '<input type="checkbox" name="swz_ec_open_after_checkout" value="1" style="margin-top:2px;"' . ($openAfter ? ' checked' : '') . ' />'
-            . '<span><strong>Open the editor after checkout.</strong> <span class="swz-muted">When a classic-cart order activates instantly (free products), skip the &ldquo;order complete&rdquo; page and open the workspace with the prompt already building.</span></span>'
+            . '<div class="swz-form-grid">'
+            . '<fieldset class="swz-fieldset"><legend class="swz-label">Which workspace is offered first?</legend>' . $policyOptions
+            . '<p class="swz-hint">Workspaces with no credits left are not listed (when the customer has two to five).</p></fieldset>'
+            . '<div>'
+            . $this->field('For customers with no workspace',
+                '<select name="swz_ec_starter" class="swz-input">' . $starterOptions . '</select>',
+                'A free product here is offered as &ldquo;Start a new workspace&rdquo;: one click sets it up and opens the editor. '
+                . 'A paid product, or none, sends them to the cart with the prompt kept.')
+            . '<label class="swz-check">'
+            . '<input type="checkbox" name="swz_ec_open_after_checkout" value="1"' . ($openAfter ? ' checked' : '') . ' />'
+            . '<span><strong>Open the editor after checkout</strong> '
+            . $this->tip('When a cart order is set up at once (free products), the editor opens with the prompt building '
+                . 'instead of the &ldquo;order complete&rdquo; page.') . '</span>'
             . '</label></div>'
             . '</div>'
-            . '<div style="margin-top:14px;"><button type="submit" class="swz-save">Save</button></div>'
+            . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary">Save</button></div>'
             . '</form>';
-        $out .= '</div>';
         return $out;
     }
 
     /**
-     * "Recent existing-customer logins" diagnostics (v1.26.0): the last ~20
-     * times a signed-in customer arrived with a prompt and what the resolver
-     * did with it — opened an existing workspace, set up a starter, sent to
-     * the cart, showed the chooser, or failed (and why, in the note).
+     * Recent sign-ins with a prompt (v1.26.0): the last ~20 times a signed-in
+     * customer arrived with a prompt and what happened: an existing workspace
+     * opened, a new one set up, sent to the cart, shown the list, or failed
+     * (and why, in the detail).
      */
     private function renderExistingLogins(): string
     {
-        $out = '<h3 class="swz-section-title">Recent existing-customer logins</h3>';
-        $out .= '<p class="swz-lede">Customers who signed in with a prompt (and classic-cart orders that opened the editor '
-            . 'from checkout), newest first &mdash; what each one was routed to.</p>';
+        $out = $this->sectionHead('Recent sign-ins with a prompt',
+            'Customers who signed in with a prompt, and cart orders that opened the editor after checkout, newest first.');
 
         $rows = [];
         try {
@@ -814,15 +942,15 @@ class Console
             $rows = [];
         }
         if (empty($rows)) {
-            return $out . '<p class="swz-muted">None yet &mdash; they will show up here as existing customers sign in with a prompt.</p>';
+            return $out . '<p class="swz-p">None yet.</p>';
         }
 
         $labels = [
-            'opened'          => ['Opened workspace', 'swz-badge-ok'],
+            'opened'          => ['Opened a workspace', 'swz-badge-ok'],
             'new_workspace'   => ['New workspace', 'swz-badge-ok'],
             'checkout_open'   => ['Opened after checkout', 'swz-badge-ok'],
-            'cart'            => ['Sent to cart', 'swz-badge-info'],
-            'chooser'         => ['Asked to choose', 'swz-badge-neutral'],
+            'cart'            => ['Sent to the cart', 'swz-badge-info'],
+            'chooser'         => ['Shown their workspaces', 'swz-badge-neutral'],
             'failed'          => ['Failed', 'swz-badge-bad'],
             'checkout_failed' => ['Failed', 'swz-badge-bad'],
         ];
@@ -833,120 +961,104 @@ class Console
             $clientId = (int) ($r->client_id ?? 0);
             $serviceId = (int) ($r->service_id ?? 0);
             $body .= '<tr>'
-                . '<td>' . $this->esc((string) ($r->created_at ?? '')) . '</td>'
-                . '<td>' . ($clientId > 0 ? '<a href="clientssummary.php?userid=' . $clientId . '">#' . $clientId . '</a>' : '<span class="swz-muted">&mdash;</span>') . '</td>'
-                . '<td>' . ($serviceId > 0 ? '<a href="clientsservices.php?id=' . $serviceId . '">#' . $serviceId . '</a>' : '<span class="swz-muted">&mdash;</span>') . '</td>'
+                . '<td class="swz-nowrap">' . $this->esc((string) ($r->created_at ?? '')) . '</td>'
+                . '<td>' . ($clientId > 0 ? '<a href="clientssummary.php?userid=' . $clientId . '">#' . $clientId . '</a>' : '&mdash;') . '</td>'
+                . '<td>' . ($serviceId > 0 ? '<a href="clientsservices.php?id=' . $serviceId . '">#' . $serviceId . '</a>' : '&mdash;') . '</td>'
                 . '<td><span class="swz-badge ' . $lab[1] . '">' . $this->esc($lab[0]) . '</span></td>'
-                . '<td class="swz-muted">' . $this->esc((string) ($r->note ?? '')) . '</td>'
+                . '<td>' . $this->esc($this->loginNote((string) ($r->note ?? ''))) . '</td>'
                 . '</tr>';
         }
-        return $out . '<div class="swz-tablewrap"><table class="swz-table"><thead><tr>'
-            . '<th>Time</th><th>Client</th><th>Workspace</th><th>Outcome</th><th>Detail</th>'
+        return $out . '<div class="swz-card swz-tablewrap"><table class="swz-table"><thead><tr>'
+            . '<th>Time</th><th>Client</th><th>Service</th><th>What happened</th><th>Detail</th>'
             . '</tr></thead><tbody>' . $body . '</tbody></table></div>';
     }
 
+    /** Older entries were written as "2 workspace(s) offered"; show them in today's words. */
+    private function loginNote(string $note): string
+    {
+        if (preg_match('/^(\d+) workspace\(s\) offered$/', $note, $m)) {
+            return (int) $m[1] === 1 ? '1 workspace listed' : (int) $m[1] . ' workspaces listed';
+        }
+        if ($note === 'no workspace yet — starter offered') {
+            return 'no workspace yet, a new one offered';
+        }
+        return $note;
+    }
+
     /**
-     * "Recent express signups" diagnostics panel — the last ~20 attempts at
-     * the frictionless flow above, each with the step ExpressSignup reached
-     * and its outcome. logModuleCall never fires from promptbox.php's
-     * public, unauthenticated context, so mod_swarmz_express_attempts (via
-     * the step/note ExpressSignup attaches at every exit) is the only place
-     * a host — or support — can see WHY a given signup failed. Shown
-     * regardless of whether Frictionless onboarding is currently on: a host
-     * who just switched it off after seeing abuse still needs to see the
-     * history that led them there.
+     * Recent sign-ups without checkout: the last ~20 attempts, each with the
+     * step the sign-up reached and its outcome. The widget endpoint is
+     * public, so WHMCS's Module Log never sees these; this list (from
+     * mod_swarmz_express_attempts) is where a host, or support, sees why a
+     * given sign-up did not go through. Shown whether the switch is on or
+     * off: a host who just switched it off still needs the history.
      */
     private function renderExpressAttempts(): string
     {
-        $out = '<h3 class="swz-section-title">Recent express signups</h3>';
-        $out .= '<p class="swz-lede">Every attempt at the frictionless signup above, newest first &mdash; '
-            . 'use this to see exactly where and why one didn&rsquo;t go through.</p>';
+        $out = $this->sectionHead('Recent sign-ups without checkout',
+            'Every attempt, newest first, with the last step it reached. Use it to see where and why one did not go through.');
 
         $rows = PromptBox::recentExpressAttempts(20);
         if (empty($rows)) {
-            return $out . '<p class="swz-muted">None yet &mdash; attempts at the frictionless signup will show up here.</p>';
+            return $out . '<p class="swz-p">None yet.</p>';
         }
 
         $body = '';
         foreach ($rows as $r) {
             $step = trim((string) ($r->step ?? ''));
             if ($step === '') {
-                $outcome = '<span class="swz-badge swz-badge-neutral">In progress&hellip;</span>';
+                $outcome = '<span class="swz-badge swz-badge-neutral">In progress</span>';
             } elseif (strpos($step, 'ok') === 0) {
-                $outcome = '<span class="swz-badge swz-badge-ok">Success</span>';
+                $outcome = '<span class="swz-badge swz-badge-ok">Signed up</span>';
             } else {
                 $outcome = '<span class="swz-badge swz-badge-bad">Failed</span>';
             }
             $prefix = trim((string) ($r->note ?? ''));
             $body .= '<tr>'
-                . '<td>' . $this->esc((string) $r->created_at) . '</td>'
-                . '<td>' . ($prefix !== '' ? $this->esc($prefix) . '&hellip;' : '<span class="swz-muted">&mdash;</span>') . '</td>'
-                . '<td>' . ($step !== '' ? '<code>' . $this->esc($step) . '</code>' : '<span class="swz-muted">&mdash;</span>') . '</td>'
+                . '<td class="swz-nowrap">' . $this->esc((string) $r->created_at) . '</td>'
+                . '<td>' . ($prefix !== '' ? $this->esc($prefix) . '&hellip;' : '&mdash;') . '</td>'
+                . '<td>' . ($step !== '' ? '<code>' . $this->esc($step) . '</code>' : '&mdash;') . '</td>'
                 . '<td>' . $outcome . '</td>'
                 . '</tr>';
         }
 
-        return $out . '<div class="swz-tablewrap"><table class="swz-table"><thead><tr>'
-            . '<th>Time</th><th>Email</th><th>Final step</th><th>Outcome</th>'
+        return $out . '<div class="swz-card swz-tablewrap"><table class="swz-table"><thead><tr>'
+            . '<th>Time</th><th>Email starts with</th><th>Last step</th><th>Outcome</th>'
             . '</tr></thead><tbody>' . $body . '</tbody></table></div>';
     }
 
     /**
-     * "Frictionless onboarding" opt-in card — email+password signup for the
-     * Prompt Box (promptbox.php?a=express), rendered above the snippet
-     * builder. Off by default; the endpoint itself re-checks
-     * Helpers::expressSignupEnabled() server-side, so this form is a
-     * convenience, never the only gate. Only reached once render() has
-     * already confirmed the provisioning (server) module is present, so the
-     * Helpers:: calls below are safe unconditionally (same assumption every
-     * other method on this page already makes).
+     * Sign-up without checkout for the Prompt Box (promptbox.php?a=express).
+     * Off by default; the endpoint itself checks
+     * Helpers::expressSignupEnabled() again, so this form is a convenience,
+     * never the only gate. Typed values that are not saved as typed are
+     * explained next to their field (Settings::cleanExpress).
      */
     private function renderExpressSignupCard(): string
     {
         require_once __DIR__ . '/ExpressSignup.php';
         $products = PromptBox::swarmzProducts();
         $saved = '';
+        $notes = [];
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_express_save'])) {
             $this->requireAdminToken();
-            $enabledIn = !empty($_POST['swz_express_enabled']) ? 'on' : 'off';
-            $tosUrlIn = trim((string) ($_POST['swz_express_tos_url'] ?? ''));
-            $tosUrlIn = preg_match('#^https?://#i', $tosUrlIn) ? $tosUrlIn : '';
-            // Same clamp Helpers::expressMinPassword() applies when reading
-            // it back, so a bad/blank/out-of-range value typed here can never
-            // produce an unusable (or unenforced) floor.
-            $minPassIn = filter_var($_POST['swz_express_min_password'] ?? 8, FILTER_VALIDATE_INT);
-            if ($minPassIn === false) {
-                $minPassIn = 8;
-            }
-            $minPassIn = max(6, min(64, (int) $minPassIn));
-            // The plans that skip the cart and checkout: only products of
-            // this module that cost nothing can be on the list.
-            $ticked = [];
-            $posted = isset($_POST['swz_express_pids']) && is_array($_POST['swz_express_pids']) ? $_POST['swz_express_pids'] : [];
-            foreach ($posted as $v) {
-                if (is_scalar($v) && (int) $v > 0) {
-                    $ticked[(int) $v] = true;
-                }
-            }
-            $chosen = [];
+            $catalog = [];
             foreach ($products as $p) {
-                $pid = (int) $p['pid'];
-                if (isset($ticked[$pid]) && ExpressSignup::isFreeProduct($pid)) {
-                    $chosen[] = $pid;
-                }
+                $catalog[(int) $p['pid']] = ['name' => (string) $p['name'], 'free' => ExpressSignup::isFreeProduct((int) $p['pid'])];
             }
-            // With no product to list there was nothing to tick: the choice
-            // stays as it was.
-            if (!empty($products)) {
-                $this->saveAddonSetting('Express Products', implode(',', $chosen));
+            $clean = Settings::cleanExpress([
+                'enabled'      => $_POST['swz_express_enabled'] ?? '',
+                'tos_url'      => $_POST['swz_express_tos_url'] ?? '',
+                'min_password' => $_POST['swz_express_min_password'] ?? '',
+                'pids'         => isset($_POST['swz_express_pids']) && is_array($_POST['swz_express_pids']) ? $_POST['swz_express_pids'] : [],
+            ], $catalog, $this->savedSettings([Settings::EXPRESS_TOS, Settings::EXPRESS_MIN_PASSWORD]));
+            foreach ($clean['values'] as $k => $v) {
+                $this->saveAddonSetting($k, $v);
             }
-            $this->saveAddonSetting('Express Signup', $enabledIn);
-            $this->saveAddonSetting('Express ToS URL', $tosUrlIn);
-            $this->saveAddonSetting('Express Min Password', (string) $minPassIn);
-            $saved = $this->notice('success',
-                'Saved. The Prompt Box widget reflects this immediately &mdash; visitors who '
-                . 'reload the page get the new behavior right away (the widget script is not cached).'
-            );
+            $notes = $clean['notes'];
+            $saved = empty($notes)
+                ? $this->notice('success', 'Saved. Visitors get the change the next time they load a page with the box.')
+                : $this->notice('warning', 'Saved, but not everything as typed. The fields below say what changed.');
         }
 
         $enabled = \WHMCS\Module\Server\Swarmz\Helpers::expressSignupEnabled();
@@ -963,70 +1075,105 @@ class Console
             $free = ExpressSignup::isFreeProduct($pid);
             $checked = $free && ($choice === null || in_array($pid, $choice, true));
             if (!$free) {
-                $note = 'Has a price, a setup fee or paid options &mdash; always goes through the cart and checkout.';
+                $note = 'Has a price, a setup fee or paid options, so it always goes through the cart.';
             } elseif (!ExpressSignup::isOrderableProduct($pid)) {
-                $note = 'Free, but retired or out of stock right now &mdash; goes to the cart until it is on sale again.';
+                $note = 'Free, but retired or out of stock, so it goes to the cart until it is on sale again.';
             } else {
-                $note = 'Free &mdash; new visitors can start on it without the cart and checkout.';
+                $note = 'Free.';
             }
-            $planRows .= '<label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;margin:0 0 10px;'
-                . ($free ? 'cursor:pointer;' : 'color:#6b7280;') . '">'
-                . '<input type="checkbox" name="swz_express_pids[]" value="' . $pid . '" style="margin-top:2px;"'
+            $planRows .= '<label class="swz-check' . ($free ? '' : ' swz-check-off') . '">'
+                . '<input type="checkbox" name="swz_express_pids[]" value="' . $pid . '"'
                 . ($checked ? ' checked' : '') . ($free ? '' : ' disabled') . ' />'
-                . '<span><strong>' . $this->esc($p['name']) . '</strong> [#' . $pid . ']' . (!empty($p['hidden']) ? ' (hidden)' : '')
-                . '<br>' . $note . '</span></label>';
+                . '<span><strong>' . $this->esc($p['name']) . '</strong>' . (!empty($p['hidden']) ? ' (hidden)' : '')
+                . ' &mdash; ' . $note . '</span></label>';
         }
         if ($planRows === '') {
-            $planRows = '<p class="swz-muted" style="margin:0 0 10px;">No products use the Swarmz provisioning module yet.</p>';
+            $planRows = '<p class="swz-hint">No product uses the Swarmz module yet.</p>';
         } elseif ($choice === null) {
-            $planRows .= '<p class="swz-muted" style="margin:0 0 10px;">No choice has been saved yet, so every free plan is ticked. Save to keep the plans you want.</p>';
+            $planRows .= '<p class="swz-hint">Nothing saved yet, so every free plan counts as ticked. Save to keep your choice.</p>';
         }
 
-        $out = '<div class="swz-section"><h3 class="swz-section-title">Frictionless onboarding</h3>';
-        $out .= '<p class="swz-section-sub">A swarmz.net-style signup for this Prompt Box: the visitor submits their '
-            . 'prompt, then just an email and a password &mdash; no address, no billing &mdash; and lands straight in '
-            . 'the builder with their app already building. The WHMCS client account is created behind the scenes; '
-            . 'address and billing are collected the normal way, at their first paid order.</p>';
+        $out = $this->sectionHead('Start free without checkout',
+            'For the free plans you tick, a visitor gives only an email address and a password after their prompt, and lands '
+            . 'in the editor with it building. WHMCS creates their client account; address and payment details are asked '
+            . 'at their first paid order, as usual.', '', 'signup');
         $out .= $saved;
-        $out .= '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '">'
+        $out .= '<form method="post" class="swz-card swz-form" action="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '#signup">'
             . $token
             . '<input type="hidden" name="swz_express_save" value="1" />'
-            . '<label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer;margin-bottom:12px;">'
-            . '<input type="checkbox" name="swz_express_enabled" value="1" style="margin-top:2px;"' . ($enabled ? ' checked' : '') . ' />'
-            . '<span><strong>Turn on frictionless onboarding.</strong> Off by default.</span>'
+            . '<label class="swz-check swz-check-lead">'
+            . '<input type="checkbox" name="swz_express_enabled" value="1"' . ($enabled ? ' checked' : '') . ' />'
+            . '<span><strong>Let visitors start free without checkout</strong> (off unless you switch it on)</span>'
             . '</label>'
-            . '<div style="margin:0 0 14px;max-width:560px;">'
-            . '<div style="font-size:13px;font-weight:600;margin:0 0 4px;">Plans that skip the cart and checkout</div>'
-            . '<p class="swz-muted" style="margin:0 0 10px;">Tick the free plans a new visitor can start on right away. '
-            . 'Every other plan goes through the cart and checkout, exactly as it does with the switch above off.</p>'
-            . $planRows
+            . '<fieldset class="swz-fieldset"><legend class="swz-label">Plans that skip the cart</legend>'
+            . $planRows . $this->fieldNote($notes, 'pids') . '</fieldset>'
+            . '<div class="swz-form-grid">'
+            . $this->field('Terms link (optional)',
+                '<input type="text" name="swz_express_tos_url" class="swz-input" value="' . $this->esc($tosUrl) . '" placeholder="https://example.com/terms" />',
+                'When set, visitors must tick &ldquo;I agree to the terms&rdquo; before the account is made.', $this->fieldNote($notes, 'tos_url'))
+            . $this->field('Shortest password allowed',
+                '<input type="number" name="swz_express_min_password" class="swz-input swz-input-num" value="' . (int) $minPassword . '" min="6" max="64" step="1" />',
+                'From 6 to 64 characters. WHMCS&rsquo;s own password rules do not apply to this form, so this is the one that counts.',
+                $this->fieldNote($notes, 'min_password'))
             . '</div>'
-            . '<label style="display:block;font-size:12px;color:#6b7280;max-width:420px;">Terms of Service URL (optional)<br>'
-            . '<input type="text" name="swz_express_tos_url" value="' . $this->esc($tosUrl) . '" placeholder="https://example.com/terms" '
-            . 'style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;" /></label>'
-            . '<p class="swz-muted" style="margin:6px 0 14px;">When set, the visitor must tick an &ldquo;I agree to the terms&rdquo; box before their account is created.</p>'
-            . '<label style="display:block;font-size:12px;color:#6b7280;max-width:180px;">Minimum password length<br>'
-            . '<input type="number" name="swz_express_min_password" value="' . (int) $minPassword . '" min="6" max="64" step="1" '
-            . 'style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;" /></label>'
-            . '<p class="swz-muted" style="margin:6px 0 14px;">Between 6 and 64 characters. Defaults to 8; WHMCS&rsquo;s own password strength meter is bypassed for this flow, so this is the only floor enforced.</p>'
-            . '<button type="submit" class="swz-save">Save</button>'
+            . '<details class="swz-details"><summary>Before you switch this on</summary><ul>'
+            . '<li>Each ticked plan needs a Swarmz plan selected on its Module Settings tab.</li>'
+            . '<li>Only free plans that are on sale and in stock skip the cart. Anything else goes to the cart, as with the switch off.</li>'
+            . '<li>The free order this makes is accepted at once, so WHMCS&rsquo;s fraud check does not run on it.</li>'
+            . '<li>It follows WHMCS&rsquo;s own &ldquo;Allow Client Registration&rdquo; setting: when that is off, this is off too.</li>'
+            . '<li>It allows fewer tries per visitor than the plain box. It has no captcha of its own; if you see automated sign-ups, '
+            . 'put bot protection in front of the page that carries the box.</li>'
+            . '<li>Visitors already on the page keep what they loaded until they reload it.</li>'
+            . '</ul></details>'
+            . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary">Save</button></div>'
             . '</form>';
-        $out .= $this->notice('info',
-            '<strong>What to check before turning this on:</strong>'
-            . '<ul style="margin:8px 0 0;padding-left:18px;">'
-            . '<li>The product behind this widget is a Swarmz product with a <strong>Plan</strong> selected (Products/Services &rarr; Module Settings).</li>'
-            . '<li>It only sets up the <strong>free</strong> plans ticked above (price 0.00, no setup fee, no paid options) that are on sale and in stock. For any other product the widget sends the visitor to the cart, exactly as it does with this switch off.</li>'
-            . '<li>The $0 order this creates is auto-accepted, which <strong>bypasses fraud screening</strong> for that order.</li>'
-            . '<li>It follows WHMCS&rsquo;s own <strong>Allow Client Registration</strong> setting: with registration switched off there, this form is off too.</li>'
-            . '<li>A stricter per-IP rate limit applies than the plain Prompt Box. The form has no captcha of its own &mdash; if your store sees automated sign-ups, put bot protection in front of the page that carries the widget.</li>'
-            . '<li>Visitors already on the page keep the mode they loaded with until they reload &mdash; the toggle reaches new page loads immediately.</li>'
-            . '</ul>'
-        );
-        $out .= '</div>';
 
         return $out;
     }
 
+    /**
+     * One form field: label, control, an optional help line (14px, full
+     * contrast) and an optional note about how a save changed the value.
+     * $controlHtml, $helpHtml and $noteHtml are trusted markup.
+     */
+    private function field(string $label, string $controlHtml, string $helpHtml = '', string $noteHtml = ''): string
+    {
+        return '<div class="swz-field"><label class="swz-field-l"><span class="swz-label">' . $this->esc($label) . '</span>'
+            . $controlHtml . '</label>'
+            . ($helpHtml !== '' ? '<p class="swz-hint">' . $helpHtml . '</p>' : '')
+            . $noteHtml . '</div>';
+    }
+
+    /** The note next to a field whose typed value was not saved as typed. Notes are trusted HTML from Settings. */
+    private function fieldNote(array $notes, string $key): string
+    {
+        if (!isset($notes[$key]) || $notes[$key] === '') {
+            return '';
+        }
+        return '<p class="swz-fnote" role="alert">' . $notes[$key] . '</p>';
+    }
+
+    /**
+     * Saved values of the given settings, exactly as stored ('' when no row).
+     *
+     * @param string[] $keys
+     * @return array<string,string>
+     */
+    private function savedSettings(array $keys): array
+    {
+        $out = array_fill_keys($keys, '');
+        try {
+            $rows = \WHMCS\Database\Capsule::table('tbladdonmodules')->where('module', 'swarmz')->whereIn('setting', $keys)->get(['setting', 'value']);
+            foreach ($rows as $r) {
+                $out[(string) $r->setting] = (string) $r->value;
+            }
+        } catch (\Throwable $e) {
+            // left empty
+        }
+        return $out;
+    }
+
+    /** Format a numeric plan field; null/blank gives a dash. */
     private function planNum($v): string
     {
         if ($v === null || $v === '') {
@@ -1129,7 +1276,7 @@ class Console
      * below), not these balances; the section caption says so explicitly.
      * The one money figure (wholesale cost) now lives in renderBillingSummary.
      */
-    private function renderSummary(array $services, array $usage, string $period): string
+    private function renderSummary(array $services, array $usage): string
     {
         $active = 0;
         foreach ($services as $s) {
@@ -1139,37 +1286,52 @@ class Console
         }
 
         // Per-lane CREDITS, summed across every workspace that has a live
-        // balance. Shown as "used of granted" per lane — never USD.
+        // balance. Shown as "used of granted" per lane, never money.
         $sum = $this->sumLaneCredits($usage);
 
-        return '<div class="swz-section">'
-            . '<h3 class="swz-section-title">Balances right now</h3>'
-            . '<p class="swz-section-sub">All customer workspaces together, this billing cycle &mdash; each number reads used of granted. The tabs above change the cost figures below, not these.</p>'
-            . '<div class="swz-cards">'
-            . $this->statCard('Active workspaces', $this->esc((string) $active),
-                'Active services in WHMCS.')
-            . $this->statCard('Build credits', $this->summaryLane($sum['buildUsed'], $sum['buildTotal']),
-                'Used of currently assigned, this cycle.')
+        return $this->sectionHead('Balances right now',
+                'All customer workspaces together, in their current billing cycle. Each figure reads used of granted.')
+            . '<div class="swz-kpis">'
+            . $this->statCard('Active workspaces', $this->esc((string) $active), 'Active services in WHMCS')
+            . $this->statCard('Build credits', $this->summaryLane($sum['buildUsed'], $sum['buildTotal']), 'Used of granted')
             . $this->statCard('Top-up credits', $sum['topup'] > 0 ? $this->esc(number_format($sum['topup'])) : '&mdash;',
-                'Purchased credits your customers still hold.')
-            . $this->statCard('Cloud credits', $this->summaryLane($sum['cloudUsed'], $sum['cloudTotal']),
-                'Used of the plans&rsquo; cloud grant.')
-            . $this->statCard('AI credits', $this->summaryLane($sum['aiUsed'], $sum['aiTotal']),
-                'Used of the plans&rsquo; AI grant.')
-            . '</div></div>';
+                'Bought, still unused')
+            . $this->statCard('Cloud credits', $this->summaryLane($sum['cloudUsed'], $sum['cloudTotal']), 'Used of granted')
+            . $this->statCard('AI credits', $this->summaryLane($sum['aiUsed'], $sum['aiTotal']), 'Used of granted')
+            . '</div>';
     }
 
     /**
-     * One monochrome stat tile: small uppercase label, ink value, muted
-     * caption. $valueHtml and $captionHtml are trusted HTML (callers escape
-     * any dynamic text); $label is escaped here.
+     * One figure in a KPI strip: label, value, short caption. $valueHtml and
+     * $captionHtml are trusted HTML (callers escape any dynamic text);
+     * $label is escaped here.
      */
     private function statCard(string $label, string $valueHtml, string $captionHtml = ''): string
     {
-        return '<div class="swz-card"><div class="swz-card-l">' . $this->esc($label) . '</div>'
-            . '<div class="swz-card-v">' . $valueHtml . '</div>'
-            . ($captionHtml !== '' ? '<div class="swz-card-c">' . $captionHtml . '</div>' : '')
+        return '<div class="swz-kpi"><div class="swz-kpi-l">' . $this->esc($label) . '</div>'
+            . '<div class="swz-kpi-v">' . $valueHtml . '</div>'
+            . ($captionHtml !== '' ? '<div class="swz-kpi-c">' . $captionHtml . '</div>' : '')
             . '</div>';
+    }
+
+    /**
+     * The period switch of the cost section: its own control, next to the
+     * figures it changes.
+     */
+    private function periodSwitch(string $period): string
+    {
+        $periods = [
+            'current_month' => 'This month',
+            'last_month'    => 'Last month',
+            'ytd'           => 'Year to date',
+        ];
+        $html = '';
+        foreach ($periods as $key => $label) {
+            $on = $key === $period;
+            $html .= '<a class="swz-seg-i' . ($on ? ' swz-on' : '') . '"' . ($on ? ' aria-current="true"' : '')
+                . ' href="' . $this->esc($this->link(['swarmz_action' => 'overview', 'period' => $key])) . '">' . $this->esc($label) . '</a>';
+        }
+        return '<div class="swz-seg" role="group" aria-label="Period">' . $html . '</div>';
     }
 
     /**
@@ -1233,14 +1395,11 @@ class Console
      * @param array $usage    platform-usage aggregate (always available)
      * @param array<int,\stdClass> $services
      */
-    private function renderBillingSummary(array $billing, array $usage, array $services): string
+    private function renderBillingSummary(array $billing, array $usage, array $services, string $period): string
     {
-        $periodLabel = $this->periodLabel(
-            (isset($usage['period']) && is_array($usage['period'])) ? $usage['period'] : [],
-            'this period'
-        );
-        $head = '<h3 class="swz-section-title">Your cost &middot; ' . $this->esc($periodLabel) . '</h3>'
-            . '<p class="swz-section-sub">What Swarmz charges you. Your own retail prices live in WHMCS.</p>';
+        $head = $this->sectionHead('Your cost',
+            'What Swarmz charges you for the period you pick. Your own prices are set on each WHMCS product.',
+            $this->periodSwitch($period));
 
         if ($billing['available'] && !empty($billing['body'])) {
             $b = $billing['body'];
@@ -1258,17 +1417,12 @@ class Console
                 $upcomingLabel = $this->esc($this->moneyCur($cents / 100, $cur));
             }
 
-            $html = '<div class="swz-section">' . $head . '<div class="swz-cards">'
-                . $this->statCard('Wholesale total', $this->esc($this->money($consumedUsd + $cloudUsd)),
-                    'AI + cloud together.')
-                . $this->statCard('AI spend', $this->esc($this->money($consumedUsd)),
-                    'Spent on AI.')
-                . $this->statCard('Cloud spend', $this->esc($this->money($cloudUsd)),
-                    'Spent on cloud compute.')
-                . $this->statCard('Upcoming invoice', $upcomingLabel,
-                    'Your next Swarmz invoice, so far.')
-                . $this->statCard('Credits consumed', $this->esc(number_format($consumedCredits)),
-                    'Build credits used in this period.')
+            $html = $head . '<div class="swz-kpis">'
+                . $this->statCard('Total cost', $this->esc($this->money($consumedUsd + $cloudUsd)), 'AI and cloud together')
+                . $this->statCard('AI', $this->esc($this->money($consumedUsd)), 'Spent on AI')
+                . $this->statCard('Cloud', $this->esc($this->money($cloudUsd)), 'Spent on hosting and compute')
+                . $this->statCard('Next invoice', $upcomingLabel, 'So far')
+                . $this->statCard('Credits used', $this->esc(number_format($consumedCredits)), 'Build credits')
                 . '</div>';
 
             // Recent invoices, if present.
@@ -1276,7 +1430,7 @@ class Console
             if (!empty($invoices)) {
                 $html .= $this->renderInvoices($invoices);
             }
-            return $html . '</div>';
+            return $html;
         }
 
         // ── Degraded mode: derive from platform-usage + configured caps. ──────
@@ -1290,26 +1444,23 @@ class Console
         $capInfo = $this->aggregateCloudCap($services, $usage);
 
         $cloudValue = $this->esc($this->money($cloudUsd));
-        $cloudCaption = 'Spent on cloud compute.';
+        $cloudCaption = 'Spent on hosting and compute';
         if ($capInfo['cap'] > 0) {
-            $cloudValue .= ' <span class="swz-of">of ' . $this->esc($this->money($capInfo['cap'])) . ' cap</span>';
-            $cloudCaption = 'Spent on cloud compute, against your plans&rsquo; total cap.';
+            $cloudValue .= ' <span class="swz-of">of ' . $this->esc($this->money($capInfo['cap'])) . '</span>';
+            $cloudCaption = 'Of your plans&rsquo; combined cloud limit';
         }
 
-        $html = '<div class="swz-section">' . $head . '<div class="swz-cards">'
-            . $this->statCard('Wholesale total', $this->esc($this->money($consumedUsd + $cloudUsd)),
-                'AI + cloud together.')
-            . $this->statCard('AI spend', $this->esc($this->money($consumedUsd)),
-                'Spent on AI.')
-            . $this->statCard('Cloud spend', $cloudValue, $cloudCaption)
-            . $this->statCard('Credits consumed', $this->esc(number_format($consumedCredits)),
-                'Build credits used in this period.')
+        $html = $head . '<div class="swz-kpis">'
+            . $this->statCard('Total cost', $this->esc($this->money($consumedUsd + $cloudUsd)), 'AI and cloud together')
+            . $this->statCard('AI', $this->esc($this->money($consumedUsd)), 'Spent on AI')
+            . $this->statCard('Cloud', $cloudValue, $cloudCaption)
+            . $this->statCard('Credits used', $this->esc(number_format($consumedCredits)), 'Build credits')
             . '</div>';
 
-        // Compact footnote: why purchased/rollover/upcoming aren't shown here.
-        $html .= '<p class="swz-note">Your own purchases, rollover and the upcoming invoice need your owner sign-in &mdash; find them on the Swarmz billing page.</p>';
+        // Why purchases and the next invoice are not shown here.
+        $html .= '<p class="swz-foot">Your invoices and the next invoice are on the billing page of your Swarmz partner dashboard.</p>';
 
-        return $html . '</div>';
+        return $html;
     }
 
     /**
@@ -1387,18 +1538,19 @@ class Console
         if ($rows === '') {
             return '';
         }
-        return '<div class="swz-tablewrap" style="margin-top:8px;"><table class="swz-table">'
+        return '<div class="swz-card swz-tablewrap" style="margin-top:12px;"><table class="swz-table">'
             . '<thead><tr><th>Date</th><th>Status</th><th class="swz-num">Due</th><th class="swz-num">Paid</th><th></th></tr></thead>'
             . '<tbody>' . $rows . '</tbody></table></div>';
     }
 
     private function renderTable(array $services, array $usage): string
     {
+        $head = $this->sectionHead('Customers',
+            'Each customer&rsquo;s credits in their current cycle (used of granted) and what their workspace cost you '
+            . 'in the period picked above. A dash means the plan has no credits of that kind.');
         if (empty($services)) {
-            return $this->notice('info',
-                'No provisioned Swarmz workspaces yet. Once a customer orders a product that uses the '
-                . 'Swarmz provisioning module and it activates, it will appear here.'
-            );
+            return $head . $this->notice('info',
+                'No workspaces yet. When a customer orders a Swarmz product and the order is accepted, they show here.');
         }
 
         $map = $usage['map'];
@@ -1407,7 +1559,7 @@ class Console
         foreach ($services as $s) {
             $tenant = (string) $s->tenantid;
             $u = isset($map[$tenant]) ? $map[$tenant] : ['credits' => 0, 'ai' => 0, 'cloud' => 0];
-            // Wholesale = the host's real cost (AI $ + Cloud $ from platform-usage).
+            // Your cost = AI + cloud from platform-usage.
             $wholesale = $u['ai'] + $u['cloud'];
             $lanes = isset($bal[$tenant]) && is_array($bal[$tenant]) ? $bal[$tenant] : null;
 
@@ -1421,35 +1573,28 @@ class Console
 
             $clientUrl = 'clientssummary.php?userid=' . (int) $s->clientid;
             $serviceUrl = 'clientsservices.php?userid=' . (int) $s->clientid . '&id=' . (int) $s->serviceid;
-            $tenantShort = strlen($tenant) > 10 ? substr($tenant, 0, 8) . '…' : $tenant;
 
             $rows .= '<tr>'
-                . '<td><a href="' . $this->esc($clientUrl) . '">' . $this->esc($name) . '</a>'
-                . ($s->domain ? '<div class="swz-muted">' . $this->esc((string) $s->domain) . '</div>' : '') . '</td>'
+                . '<td><a class="swz-strong" href="' . $this->esc($clientUrl) . '">' . $this->esc($name) . '</a>'
+                . ($s->domain ? '<div class="swz-sub2">' . $this->esc((string) $s->domain) . '</div>' : '') . '</td>'
                 . '<td>' . $this->esc((string) ($s->productname ?: '—')) . '</td>'
                 . '<td>' . $this->statusBadge((string) $s->status) . '</td>'
-                . '<td><code title="' . $this->esc($tenant) . '">' . $this->esc($tenantShort) . '</code></td>'
                 . '<td class="swz-num">' . $this->buildLaneCell($lanes) . '</td>'
                 . '<td class="swz-num">' . $this->laneCell($lanes, 'cloud') . '</td>'
                 . '<td class="swz-num">' . $this->laneCell($lanes, 'ai') . '</td>'
                 . '<td class="swz-num swz-strong">' . $this->money($wholesale) . '</td>'
-                . '<td><a class="swz-btn swz-btn-sm" href="' . $this->esc($serviceUrl) . '">Manage</a></td>'
+                . '<td class="swz-right"><a class="swz-btn swz-btn-sm" href="' . $this->esc($serviceUrl) . '" title="'
+                . $this->esc('Workspace ' . $tenant) . '">Open service</a></td>'
                 . '</tr>';
         }
 
-        return '<div class="swz-section">'
-            . '<h3 class="swz-section-title">Customers</h3>'
-            . '<p class="swz-section-sub">Per customer, this cycle &mdash; used / included. The build column also shows rollover and top-ups still available; a dash means no live balance.</p>'
-            . '<div class="swz-tablewrap"><table class="swz-table">'
+        return $head
+            . '<div class="swz-card swz-tablewrap"><table class="swz-table">'
             . '<thead><tr>'
-            . '<th>Customer</th><th>Plan</th><th>Status</th><th>Tenant</th>'
+            . '<th>Customer</th><th>Product</th><th>Status</th>'
             . '<th class="swz-num">Build credits</th><th class="swz-num">Cloud credits</th>'
-            . '<th class="swz-num">AI credits</th><th class="swz-num">Wholesale cost</th><th></th>'
-            . '</tr></thead><tbody>' . $rows . '</tbody></table></div>'
-            . '<p class="swz-muted" style="margin-top:8px;">Tenant is the Swarmz workspace id stored on the WHMCS service. '
-            . 'Wholesale cost is your AI + cloud cost from Swarmz for the selected period &mdash; set your retail price '
-            . 'in WHMCS product pricing.</p>'
-            . '</div>';
+            . '<th class="swz-num">AI credits</th><th class="swz-num">Your cost</th><th></th>'
+            . '</tr></thead><tbody>' . $rows . '</tbody></table></div>';
     }
 
     /**
@@ -1476,7 +1621,7 @@ class Console
             $extra[] = '+' . number_format($topup) . ' top-up';
         }
         if (!empty($extra)) {
-            $main .= '<div class="swz-muted">' . $this->esc(implode(' · ', $extra)) . ' left</div>';
+            $main .= '<div class="swz-sub2">' . $this->esc(implode(' · ', $extra)) . ' left</div>';
         }
         return $main;
     }
@@ -1511,7 +1656,7 @@ class Console
         if ($total === null || (float) $total <= 0) {
             return '—';
         }
-        return number_format($used) . ' <span class="swz-muted">/ ' . number_format((float) $total) . '</span>';
+        return number_format($used) . ' <span class="swz-of">of ' . number_format((float) $total) . '</span>';
     }
 
     // ------------------------------------------------------------- helpers
@@ -1612,9 +1757,9 @@ class Console
                 return '';
             }
             return $this->notice('info',
-                '<strong>Module update available:</strong> v' . $this->esc(Updater::currentVersion())
-                . ' &rarr; v' . $this->esc((string) $info['version'])
-                . ' &nbsp; <a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'update'])) . '">Review &amp; update</a>'
+                '<strong>A new version of the module is out:</strong> ' . $this->esc((string) $info['version'])
+                . ' (you have ' . $this->esc(Updater::currentVersion()) . '). '
+                . '<a href="' . $this->esc($this->link(['swarmz_action' => 'update'])) . '">See what changed and update</a>'
             );
         } catch (\Throwable $e) {
             return '';
@@ -1622,83 +1767,93 @@ class Console
     }
 
     /**
-     * "Update" page: current vs latest, release notes, environment preflight,
-     * and the one-click install (POST + WHMCS admin token). GET never mutates;
-     * "Check again" forces a fresh version check.
+     * "Updates" page: installed vs latest published version and when that
+     * was last checked, release notes, the checks an in-console install
+     * needs, and the install itself (POST + WHMCS admin token). GET never
+     * changes anything; "Check now" forces a fresh version check.
      */
     private function renderUpdatePage(): string
     {
-        $back = '<div class="swz-toolbar"><div class="swz-tabs"></div><div class="swz-actions">'
-            . '<a class="swz-btn" href="' . $this->esc($this->link([])) . '">&larr; Back to dashboard</a>'
-            . '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'update', 'recheck' => '1'])) . '">Check again</a>'
-            . '</div></div>';
-        $title = '<h3 class="swz-section-title">Module updates</h3>';
-        $out = $back . $title;
+        $out = $this->pageHead('Updates',
+            'The console looks for a new release at most every few hours. An update replaces the module files only: '
+            . 'settings, customers and their workspaces are not touched.',
+            '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'update', 'recheck' => '1'])) . '">Check now</a>');
 
-        // Explicit, admin-clicked install — never automatic.
+        // Explicit, admin-clicked install, never automatic.
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_do_update'])) {
             $this->requireAdminToken();
             $result = Updater::performUpdate(isset($_POST['swz_confirm_overwrite']));
             if (!empty($result['ok'])) {
                 return $out . $this->notice('success',
-                    '<strong>Updated to v' . $this->esc($result['to']) . '.</strong> '
-                    . (int) $result['files'] . ' files installed; the previous version was backed up to '
+                    '<strong>Updated to ' . $this->esc($result['to']) . '.</strong> '
+                    . (int) $result['files'] . ' files installed. The previous files were saved to '
                     . '<code>' . $this->esc(str_replace($this->whmcsRootForDisplay(), '', (string) $result['backup'])) . '</code>. '
-                    . 'Open <strong>System Settings &rarr; Addon Modules</strong> once so WHMCS runs the version upgrade, then reload this console.'
-                    . (!empty($result['note']) ? '<br><span class="swz-muted">' . $this->esc((string) $result['note']) . '</span>' : '')
+                    . 'Open <strong>System Settings &rarr; Addon Modules</strong> once so WHMCS finishes the upgrade, then reload this console.'
+                    . (!empty($result['note']) ? '<br>' . $this->esc((string) $result['note']) : '')
                 );
             }
-            $out .= $this->notice('danger', '<strong>Update not applied:</strong> ' . $this->esc((string) ($result['error'] ?? 'unknown error')));
+            $out .= $this->notice('danger', '<strong>The update was not installed:</strong> ' . $this->esc((string) ($result['error'] ?? 'unknown error')));
         }
 
         $force = isset($_REQUEST['recheck']);
         $info = Updater::check($force);
         $current = Updater::currentVersion();
+        $latest = !empty($info['ok']) && isset($info['version']) ? (string) $info['version'] : '';
+        $checkedAt = !empty($info['ok']) ? (int) ($info['checked_at'] ?? 0) : 0;
+        $available = !empty($info['ok']) && Updater::updateAvailable($info);
+
+        if (empty($info['ok'])) {
+            $state = '<span class="swz-badge swz-badge-warn">Could not check</span>';
+        } elseif ($available) {
+            $state = '<span class="swz-badge swz-badge-info">Update available</span>';
+        } else {
+            $state = '<span class="swz-badge swz-badge-ok">Up to date</span>';
+        }
+        $out .= '<div class="swz-kpis">'
+            . $this->statCard('Installed', $this->esc($current), $state)
+            . $this->statCard('Latest published', $latest !== '' ? $this->esc($latest) : '&mdash;',
+                empty($info['ok']) ? $this->esc('The release list could not be reached: ' . (string) ($info['error'] ?? 'unknown')) : 'From the module&rsquo;s release page')
+            . $this->statCard('Last checked', $checkedAt > 0 ? $this->esc(Setup::ago(time() - $checkedAt)) : 'Not yet',
+                $checkedAt > 0 ? $this->esc(gmdate('j M Y, H:i', $checkedAt) . ' UTC') : 'Press Check now')
+            . '</div>';
 
         if (empty($info['ok'])) {
             return $out . $this->notice('warning',
-                'Could not reach the release feed just now (' . $this->esc((string) ($info['error'] ?? 'unknown')) . '). '
-                . 'You are on v' . $this->esc($current) . '; try again in a few minutes.'
-            );
+                'The list of releases could not be reached just now. Try <strong>Check now</strong> again in a few minutes.');
         }
 
-        if (!Updater::updateAvailable($info)) {
-            $latest = isset($info['version']) ? (string) $info['version'] : '';
-            $out .= $this->notice('success', ($latest !== '' && version_compare($current, $latest, '>'))
-                ? 'You are on v' . $this->esc($current) . ', which is newer than the latest published release (v'
-                    . $this->esc($latest) . '). There is nothing to install.'
-                : 'You are up to date &mdash; v' . $this->esc($current) . ' is the latest release.');
+        if (!$available) {
+            if ($latest !== '' && version_compare($current, $latest, '>')) {
+                $out .= '<p class="swz-p">Your version is newer than the latest published one, so there is nothing to install.</p>';
+            }
             return $out;
         }
 
-        $out .= $this->notice('info',
-            '<strong>v' . $this->esc((string) $info['version']) . ' is available</strong> (you are on v' . $this->esc($current) . ').'
-        );
-
         if (!empty($info['notes'])) {
-            $out .= '<div class="swz-tablewrap" style="padding:16px 18px;font-size:12.5px;line-height:1.6;max-height:340px;overflow:auto;">'
-                . $this->mdNotes((string) $info['notes']) . '</div>';
+            $out .= $this->sectionHead('What is new in ' . (string) $info['version']);
+            $out .= '<div class="swz-card swz-notes">' . $this->mdNotes((string) $info['notes']) . '</div>';
         }
 
-        // Preflight — every row must be green before the button does anything.
+        // Checks: every row must pass before the button does anything.
         $rows = '';
         $allOk = true;
         foreach (Updater::preflight() as $c) {
             $allOk = $allOk && $c['ok'];
             $badge = $c['ok']
-                ? '<span class="swz-badge swz-badge-ok">OK</span>'
+                ? '<span class="swz-badge swz-badge-ok">Ready</span>'
                 : '<span class="swz-badge swz-badge-warn">Blocked</span>';
-            $rows .= '<tr><td>' . $this->esc($c['label']) . '</td><td>' . $badge . '</td>'
-                . '<td class="swz-muted">' . $this->esc($c['detail']) . '</td></tr>';
+            $rows .= '<tr><td class="swz-strong">' . $this->esc($c['label']) . '</td><td>' . $badge . '</td>'
+                . '<td>' . $this->esc($c['detail']) . '</td></tr>';
         }
-        $out .= '<div class="swz-tablewrap"><table class="swz-table">'
-            . '<thead><tr><th>Check</th><th></th><th>Detail</th></tr></thead>'
+        $out .= $this->sectionHead('Before installing', 'The console can only install an update when all of these pass.');
+        $out .= '<div class="swz-card swz-tablewrap"><table class="swz-table">'
+            . '<thead><tr><th>Check</th><th>State</th><th>Detail</th></tr></thead>'
             . '<tbody>' . $rows . '</tbody></table></div>';
 
         if (!$allOk) {
             $out .= $this->notice('warning',
-                'One or more checks are blocked, so the in-admin update is disabled. You can always update by '
-                . 'uploading the release ZIP over the WHMCS root instead &mdash; same result, same safety.'
+                'A check is blocked, so the update cannot be installed from here. You can always update by '
+                . 'uploading the release ZIP over the WHMCS folder instead; the result is the same.'
             );
             return $out;
         }
@@ -1710,49 +1865,48 @@ class Console
         $touched = array_merge($local['modified'], $local['missing']);
         $needsConfirm = !$local['manifest'] || !empty($touched);
         if ($local['manifest'] && empty($touched)) {
-            $out .= $this->notice('success', 'No local modifications detected &mdash; every module file matches the installed release, so updating is safe.');
+            $out .= '<p class="swz-p">Every module file matches the installed release, so nothing of yours is overwritten.</p>';
         } elseif ($local['manifest']) {
             $rows = '';
             foreach ($local['modified'] as $f) {
-                $rows .= '<tr><td><code>' . $this->esc($f) . '</code></td><td><span class="swz-badge swz-badge-warn">Modified locally</span></td></tr>';
+                $rows .= '<tr><td><code>' . $this->esc($f) . '</code></td><td><span class="swz-badge swz-badge-warn">Changed here</span></td></tr>';
             }
             foreach ($local['missing'] as $f) {
-                $rows .= '<tr><td><code>' . $this->esc($f) . '</code></td><td><span class="swz-badge swz-badge-warn">Deleted locally</span></td></tr>';
+                $rows .= '<tr><td><code>' . $this->esc($f) . '</code></td><td><span class="swz-badge swz-badge-warn">Deleted here</span></td></tr>';
             }
             $out .= $this->notice('warning',
-                '<strong>' . count($touched) . ' file(s) on this install differ from what the installed release shipped</strong> '
-                . '&mdash; usually hand-edited templates or custom tweaks. Updating overwrites them with the new versions. '
-                . 'They are included in the automatic backup, but re-applying your changes afterwards is on you.');
-            $out .= '<div class="swz-tablewrap"><table class="swz-table">'
-                . '<thead><tr><th>File</th><th></th></tr></thead><tbody>' . $rows . '</tbody></table></div>';
+                '<strong>' . count($touched) . ' ' . (count($touched) === 1 ? 'file differs' : 'files differ') . ' from the installed release</strong>, '
+                . 'usually edited templates. The update replaces them with the new versions. '
+                . 'They are included in the backup, but you need to apply your changes again afterwards.');
+            $out .= '<div class="swz-card swz-tablewrap"><table class="swz-table">'
+                . '<thead><tr><th>File</th><th>State</th></tr></thead><tbody>' . $rows . '</tbody></table></div>';
         } else {
             $out .= $this->notice('info',
-                'This install predates per-file change tracking, so local modifications cannot be ruled out automatically. '
-                . 'Everything is backed up before the update; confirm below to proceed. From the next version on, '
-                . 'hand-edited files are detected and listed here individually.');
+                'This install is older than per-file change tracking, so edited files cannot be listed. '
+                . 'Everything is backed up before the update; tick the box below to go ahead.');
         }
 
         $token = $this->adminFormToken();
         $confirm = '';
-        $btnAttrs = '';
         if ($needsConfirm) {
-            $confirm = '<label style="display:flex;align-items:flex-start;gap:8px;margin:14px 0 0;font-size:12.5px;cursor:pointer;">'
-                . '<input type="checkbox" name="swz_confirm_overwrite" value="1" style="margin-top:2px;" '
+            $confirm = '<label class="swz-check">'
+                . '<input type="checkbox" name="swz_confirm_overwrite" value="1" '
                 . 'onchange="document.getElementById(\'swz-upd-btn\').disabled=!this.checked;" />'
-                . '<span>I understand the files listed above will be overwritten by the new release (a full backup is made first).</span>'
+                . '<span>Replace the files listed above with the new release (a full backup is made first).</span>'
                 . '</label>';
             $btnAttrs = ' id="swz-upd-btn" disabled';
         } else {
             $btnAttrs = ' id="swz-upd-btn"';
         }
-        $out .= '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'update'])) . '">'
+        $out .= '<form method="post" class="swz-form-end" action="' . $this->esc($this->link(['swarmz_action' => 'update'])) . '">'
             . $token
             . '<input type="hidden" name="swz_do_update" value="1" />'
             . $confirm
-            . '<p style="margin:14px 0 0;"><button type="submit" class="swz-btn"' . $btnAttrs . ' '
-            . 'style="background:#4f46e5;border-color:#4f46e5;color:#fff;font-weight:600;">Update to v' . $this->esc((string) $info['version']) . '</button> '
-            . '<span class="swz-muted" style="margin-left:8px;">Downloads the release from the module&rsquo;s official repository, verifies its SHA-256 checksum, backs up the current files, then installs. Settings and data are untouched.</span></p>'
-            . '</form>';
+            . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary"' . $btnAttrs . '>Update to '
+            . $this->esc((string) $info['version']) . '</button>'
+            . $this->tip('Downloads the release from the module&rsquo;s official page, checks its SHA-256 checksum, '
+                . 'saves a copy of the current files, then installs.')
+            . '</div></form>';
 
         return $out;
     }
@@ -1763,51 +1917,11 @@ class Console
         return defined('ROOTDIR') ? rtrim((string) ROOTDIR, '/') . '/' : '';
     }
 
-    /**
-     * Warn when two or more Swarmz plans are sold here but WHMCS allows no
-     * package upgrade between them (Setup → Products → Upgrades tab): the
-     * platform then shows customers "contact {host}" in the editor's plan
-     * picker rather than a dead-end upgrade link. Empty string when upgrades
-     * are configured, the table is unreadable, or there is only one plan.
-     */
-    private function upgradesConfigNotice(): string
-    {
-        try {
-            $catalog = \WHMCS\Module\Server\Swarmz\Helpers::whmcsPlanCatalog();
-        } catch (\Throwable $e) {
-            return '';
-        }
-        if (!is_array($catalog) || !isset($catalog['upgrades'])) {
-            return '';
-        }
-        $sellable = isset($catalog['sellable']) && is_array($catalog['sellable']) ? $catalog['sellable'] : [];
-        if (count($sellable) < 2) {
-            return '';
-        }
-        foreach ((array) $catalog['upgrades'] as $targets) {
-            if (!empty($targets)) {
-                return '';
-            }
-        }
-        return $this->notice('warning',
-            '<strong>Customers can&rsquo;t upgrade from their editor yet.</strong> You sell '
-            . count($sellable) . ' Swarmz plans, but no product allows an upgrade to another, so the '
-            . 'plan picker inside the editor tells customers to contact you. Allow upgrades on each product under '
-            . '<strong>Setup &rarr; Products/Services &rarr; (product) &rarr; Upgrades</strong> and they can move up on their own '
-            . '&mdash; the picker follows that configuration automatically.'
-        );
-    }
-
     private function notice(string $type, string $html): string
     {
-        $colors = [
-            'info'    => ['#fafafa', '#e5e7eb', '#4b5563'],
-            'success' => ['#f0fdf4', '#dcfce7', '#166534'],
-            'warning' => ['#fffbeb', '#fef3c7', '#92400e'],
-            'danger'  => ['#fef2f2', '#fee2e2', '#991b1b'],
-        ];
-        $c = isset($colors[$type]) ? $colors[$type] : $colors['info'];
-        return '<div class="swz-notice" style="background:' . $c[0] . ';border:1px solid ' . $c[1] . ';color:' . $c[2] . ';">' . $html . '</div>';
+        $type = in_array($type, ['info', 'success', 'warning', 'danger'], true) ? $type : 'info';
+        return '<div class="swz-notice swz-notice-' . $type . '" role="' . ($type === 'danger' || $type === 'warning' ? 'alert' : 'status') . '">'
+            . $html . '</div>';
     }
 
     private function money(float $n): string
@@ -1816,17 +1930,28 @@ class Console
     }
 
     /**
-     * Housekeeping on every console load: remove the updater's own working
-     * folders (a previous module copy moved aside during an update). Says so
-     * only when one could not be removed.
+     * Housekeeping, run once per console load: remove the updater's own
+     * working folders (a previous module copy moved aside during an update).
+     * Returns the ones that could not be removed.
+     *
+     * @return string[]
      */
+    private function leftoverDirs(): array
+    {
+        if ($this->leftovers === null) {
+            try {
+                $this->leftovers = array_values(array_map('strval', (array) Updater::sweepWorkingDirs()));
+            } catch (\Throwable $e) {
+                $this->leftovers = [];
+            }
+        }
+        return $this->leftovers;
+    }
+
+    /** Says so when an old module copy could not be removed. */
     private function workingDirsNotice(): string
     {
-        try {
-            $left = Updater::sweepWorkingDirs();
-        } catch (\Throwable $e) {
-            return '';
-        }
+        $left = $this->leftoverDirs();
         if (empty($left)) {
             return '';
         }
@@ -1838,27 +1963,6 @@ class Console
             '<strong>An old copy of the module could not be removed.</strong> '
             . 'PHP does not own those files, so the console cannot delete them for you. '
             . 'Please delete ' . (count($left) > 1 ? 'these folders' : 'this folder') . ' on the server:' . $list
-        );
-    }
-
-    /**
-     * The Prompt Box and the returning-customer page build their links from
-     * WHMCS's own System URL — never from the address a request came in on.
-     * Without it they have nowhere to point, so say so.
-     */
-    private function systemUrlNotice(): string
-    {
-        try {
-            if (PromptBox::systemUrl() !== '') {
-                return '';
-            }
-        } catch (\Throwable $e) {
-            return '';
-        }
-        return $this->notice('warning',
-            '<strong>WHMCS has no System URL set.</strong> '
-            . 'The Prompt Box and the page returning customers confirm their prompt on take their address from it. '
-            . 'Set it under <em>System Settings &rarr; General Settings &rarr; WHMCS System URL</em> (an https address).'
         );
     }
 
@@ -1875,10 +1979,8 @@ class Console
      */
     private function renderAdminSso(): string
     {
-        $back = '<div class="swz-toolbar"><div class="swz-tabs"></div><div class="swz-actions">'
-            . '<a class="swz-btn" href="' . $this->esc($this->link([])) . '">&larr; Back to dashboard</a>'
-            . '</div></div>';
-        $title = '<h3 class="swz-section-title">Open workspace</h3>';
+        $back = '';
+        $title = $this->pageHead('Open workspace');
 
         $serviceId = (int) ($_REQUEST['serviceid'] ?? 0);
         if ($serviceId <= 0) {
@@ -1893,8 +1995,10 @@ class Console
             return $back . $title
                 . '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'adminsso', 'serviceid' => $serviceId])) . '">'
                 . $this->adminFormToken()
-                . '<p class="swz-section-sub">You are about to sign in to the workspace of service #' . (int) $serviceId . ' as its owner.</p>'
-                . '<button type="submit" class="swz-save">Open workspace</button>'
+                . '<p class="swz-p">You are about to sign in to the workspace of service #' . (int) $serviceId . ' as its owner. '
+                . 'It opens in this tab.</p>'
+                . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary">Open workspace</button>'
+                . '<a class="swz-btn" href="clientsservices.php?id=' . (int) $serviceId . '">Cancel</a></div>'
                 . '</form>';
         }
         $this->requireAdminToken();
@@ -1902,8 +2006,8 @@ class Console
         $tenantId = \WHMCS\Module\Server\Swarmz\Helpers::getTenantId($serviceId);
         if ($tenantId === null || $tenantId === '') {
             return $back . $title . $this->notice('warning',
-                'Service #' . (int) $serviceId . ' has no Swarmz tenant yet — it is not provisioned '
-                . '(or provisioning failed). Check the service&rsquo;s Module Log.'
+                'Service #' . (int) $serviceId . ' has no workspace yet. Run <strong>Create</strong> under Module Commands on the service; '
+                . 'if that failed before, the Module Log says why.'
             );
         }
 
@@ -1914,7 +2018,7 @@ class Console
         }
         if ($key === '') {
             return $back . $title . $this->notice('warning',
-                'No API key available — set one in this console&rsquo;s settings or on the service&rsquo;s server.'
+                'There is no API key to sign in with. Enter it under System Settings &rarr; Addon Modules &rarr; Swarmz Reseller Console &rarr; Configure.'
             );
         }
 
@@ -1949,9 +2053,9 @@ class Console
         } catch (\WHMCS\Module\Server\Swarmz\SwarmzApiException $e) {
             $status = $e->getStatusCode();
             $why = $status === 409 ? 'the workspace is suspended'
-                : ($status === 410 ? 'the workspace was terminated'
+                : ($status === 410 ? 'the workspace was ended'
                 : ($status === 401 ? 'the API key was rejected'
-                : 'the API returned HTTP ' . (int) $status));
+                : 'Swarmz answered with error ' . (int) $status));
             \WHMCS\Module\Server\Swarmz\Helpers::moduleLog(
                 'AdminSSO.Refused',
                 [
@@ -1962,11 +2066,11 @@ class Console
                 ['status' => (int) $status, 'error' => $e->getErrorCode()]
             );
             return $back . $title . $this->notice('warning',
-                'Could not sign in to workspace for service #' . (int) $serviceId . ' &mdash; ' . $why . '.'
+                'Could not open the workspace of service #' . (int) $serviceId . ': ' . $why . '.'
             );
         } catch (\Throwable $e) {
             return $back . $title . $this->notice('danger',
-                'SSO failed: <code>' . $this->esc($this->scrub($e->getMessage())) . '</code>'
+                'Could not open the workspace: ' . $this->esc($this->scrub($e->getMessage()))
             );
         }
     }
@@ -1988,13 +2092,11 @@ class Console
                 require_once $path;
             }
         }
-        $back = '<div class="swz-toolbar"><div class="swz-tabs"></div><div class="swz-actions">'
-            . '<a class="swz-btn" href="' . $this->esc($this->link([])) . '">&larr; Back to dashboard</a>'
-            . '</div></div>';
-        $title = '<h3 class="swz-section-title">Credit packs</h3>';
+        $back = '';
+        $title = '';
 
         if (!class_exists('\\WHMCS\\Module\\Addon\\Swarmz\\CreditPacks')) {
-            return $back . $title . $this->notice('danger', 'CreditPacks library missing — reinstall the console addon.');
+            return $this->pageHead('Credit packs') . $this->notice('danger', 'A module file is missing (lib/CreditPacks.php). Upload the release ZIP again.');
         }
         // Lazy schema: robust even when activate/upgrade never ran on ≥ 1.11.0.
         CreditPacks::ensureSchema();
@@ -2007,14 +2109,14 @@ class Console
         $catalog = [];
         $catalogError = '';
         if ($this->apiKey === '') {
-            $catalogError = 'Set your API Key in the module settings to load your Swarmz packs.';
+            $catalogError = 'Connect to Swarmz first: enter your API key in the <a href="configaddonmods.php#swarmz">addon settings</a> to see your packs.';
         } else {
             try {
                 $api = new \WHMCS\Module\Server\Swarmz\Api($this->apiKey, $this->baseUrl);
                 $catalog = $api->listCreditPacks();
             } catch (\Throwable $e) {
-                $catalogError = 'Could not reach your Swarmz pack catalog right now &mdash; '
-                    . 'already-mapped packs keep working with their cached amounts.';
+                $catalogError = 'Your packs could not be loaded from Swarmz just now. '
+                    . 'Add-ons that already grant credits keep working with the amounts they have.';
             }
         }
         $byCode = [];
@@ -2046,7 +2148,7 @@ class Console
             if ($addonId > 0) {
                 CreditPacks::set($addonId, 0);
                 $actionNotices[] = ['success',
-                    'Unlinked. The WHMCS addon itself was not touched &mdash; hide or retire it in WHMCS if you no longer sell it.'];
+                    'Unlinked: that add-on no longer grants credits. The add-on itself is still in WHMCS; hide or retire it there if you no longer sell it.'];
             }
         }
 
@@ -2057,10 +2159,10 @@ class Console
             if ($addonId > 0 && isset($byCode[$code])) {
                 CreditPacks::set($addonId, $byCode[$code]['credits'], $code, $byCode[$code]['name']);
                 $actionNotices[] = ['success',
-                    'Linked &mdash; the addon now grants ' . number_format($byCode[$code]['credits'])
+                    'Linked: the add-on now grants ' . number_format($byCode[$code]['credits'])
                     . ' credits as &ldquo;' . $this->esc($byCode[$code]['name']) . '&rdquo;.'];
             } elseif ($addonId > 0) {
-                $actionNotices[] = ['warning', 'That pack is not in your Swarmz catalog &mdash; nothing linked.'];
+                $actionNotices[] = ['warning', 'That pack is not in your Swarmz account, so nothing was linked.'];
             }
         }
 
@@ -2070,16 +2172,16 @@ class Console
             if (isset($byCode[$code])) {
                 $actionNotices[] = $this->createDraftAddonForPack($code, $byCode[$code]);
             } else {
-                $actionNotices[] = ['warning', 'That pack is not in your Swarmz catalog &mdash; nothing created.'];
+                $actionNotices[] = ['warning', 'That pack is not in your Swarmz account, so nothing was created.'];
             }
         }
 
         $saved = null;
         $warnings = [];
         if ($isPost && isset($_POST['swz_packs_save'])) {
-            // WHMCS admin CSRF token (belt and braces — validate when available).
+            // WHMCS admin form token, checked before anything is saved.
             $this->requireAdminToken();
-            // Existing state BEFORE applying — needed to keep a mapping whose
+            // Existing state BEFORE applying: needed to keep a mapping whose
             // pack has vanished from the catalog (never silently unmap it).
             $existing = [];
             foreach (CreditPacks::listAddons() as $row) {
@@ -2092,13 +2194,19 @@ class Console
             $count = 0;
             foreach ($sel as $addonId => $choice) {
                 $addonId = (int) $addonId;
-                $choice = (string) $choice;
+                $choice = is_scalar($choice) ? (string) $choice : '';
+                $label = isset($existing[$addonId]) ? '&ldquo;' . $this->esc($existing[$addonId]['name']) . '&rdquo;' : 'Add-on #' . $addonId;
                 if ($choice === 'custom') {
-                    // blank / non-numeric / 0 → unmapped
-                    $amount = max(0, (int) ($cust[$addonId] ?? 0));
+                    $raw = isset($cust[$addonId]) && is_scalar($cust[$addonId]) ? trim((string) $cust[$addonId]) : '';
+                    $amount = self::customCredits($raw);
+                    if ($amount === null) {
+                        $warnings[] = $label . ': &ldquo;' . $this->esc($raw) . '&rdquo; is not a whole number of credits, so nothing changed. '
+                            . 'Type a number such as 500 (or 0 to stop it granting credits).';
+                        continue;
+                    }
                     if ($amount > CreditPacks::MAX_CUSTOM_CREDITS) {
-                        $warnings[] = 'Addon #' . $addonId . ': a pack holds at most '
-                            . number_format(CreditPacks::MAX_CUSTOM_CREDITS) . ' credits &mdash; left unchanged.';
+                        $warnings[] = $label . ': a pack holds at most '
+                            . number_format(CreditPacks::MAX_CUSTOM_CREDITS) . ' credits, so nothing changed.';
                         continue;
                     }
                     CreditPacks::set($addonId, $amount);
@@ -2112,7 +2220,8 @@ class Console
                         // the cached amount rather than breaking a live seller.
                         CreditPacks::set($addonId, (int) $prev['credits'], $code, (string) ($prev['pack_name'] ?? ''));
                     } else {
-                        $warnings[] = 'Pack &ldquo;' . $this->esc($code) . '&rdquo; no longer exists on Swarmz &mdash; addon #' . $addonId . ' left unchanged.';
+                        $warnings[] = 'The pack &ldquo;' . $this->esc($code) . '&rdquo; is no longer in your Swarmz account, so '
+                            . $label . ' was left as it was.';
                         continue;
                     }
                 } else {
@@ -2123,14 +2232,7 @@ class Console
             $saved = $count;
         }
 
-        $intro = '<p class="swz-lede">Your Swarmz packs, and how each one is sold in WHMCS. '
-            . 'Define packs on Swarmz under Dashboard &rarr; Settings &rarr; Plans &rarr; <strong>Credit packs</strong> '
-            . '&mdash; the catalog decides what each pack is worth, and every sale is counted per pack right there. '
-            . 'For each pack below, <strong>Create addon</strong> makes a ready-linked WHMCS Product Addon as a '
-            . '<strong>hidden draft</strong>: check its price in WHMCS and untick &ldquo;Hidden&rdquo; when you are happy '
-            . '&mdash; nothing is sellable until you do. Already have an addon for it? Link it instead. '
-            . 'When a customer pays for a linked addon, the credits land in their workspace within seconds, '
-            . 'amounts stay in sync with your catalog automatically, and a double-paid invoice can never double-grant.</p>';
+        $intro = '';
 
         $rows = CreditPacks::listAddons();
         $linkedByCode = [];
@@ -2154,8 +2256,8 @@ class Console
             $notice .= $this->notice('warning', $catalogError);
         } elseif (empty($byCode) && !$showAll && empty($linkedByCode)) {
             $notice .= $this->notice('info',
-                'No credit packs defined on Swarmz yet. Add them under <strong>Dashboard &rarr; Settings '
-                . '&rarr; Plans &rarr; Credit packs</strong> and they appear here, one click away from selling.'
+                'Your Swarmz account has no credit packs yet. Create them in your Swarmz partner dashboard '
+                . '(Settings &rarr; Plans &rarr; Credit packs) and they show here, ready to sell.'
             );
         }
         foreach ($actionNotices as $an) {
@@ -2164,78 +2266,107 @@ class Console
         foreach ($warnings as $w) {
             $notice .= $this->notice('warning', $w);
         }
-        if ($saved !== null) {
-            $notice .= $this->notice('success', 'Mappings saved.');
+        if ($saved !== null && empty($warnings)) {
+            $notice .= $this->notice('success', 'Saved.');
+        } elseif ($saved !== null && $saved > 0) {
+            $notice .= $this->notice('success', 'The other changes were saved.');
         }
 
         if (!$showAll) {
-            return $back . $title . $intro . $notice
+            return $this->pageHead('Credit packs',
+                    'Extra credits customers buy from their service page. Each pack is a WHMCS product add-on; when its invoice is paid, '
+                    . 'the credits reach the customer&rsquo;s workspace within seconds, once per paid invoice line.',
+                    '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'creditpacks', 'swz_all' => 1])) . '">All add-ons</a>')
+                . $notice
                 . $this->renderPackCatalogView($byCode, $linkedByCode, $customRows, $unmappedRows, $token);
         }
 
-        // ── Advanced view: every Product Addon, mapped by hand ─────────────
+        // ── Every product add-on, set by hand ─────────────
+        $title = $this->pageHead('Credit packs: all add-ons',
+            'Every product add-on in WHMCS, and the credits each one grants when it is paid.',
+            '<a class="swz-btn" href="' . $this->esc($this->link(['swarmz_action' => 'creditpacks'])) . '">Back to your packs</a>');
         if (empty($rows)) {
-            return $back . $title . $intro . $notice . $this->notice('info',
-                'No Product Addons exist yet. Use <strong>Create addon</strong> on the packs view, or create one '
-                . 'under <strong>Setup &rarr; Products/Services &rarr; Product Addons</strong>.'
+            return $title . $notice . $this->notice('info',
+                'There are no product add-ons yet. Use <strong>Create add-on</strong> next to a pack, or create one under '
+                . '<strong>System Settings &rarr; Product Addons</strong>.'
             );
         }
 
         $body = '';
         foreach ($rows as $r) {
-            $assigned = array_filter(array_map('trim', explode(',', $r['packages'])));
-            $cycle = $this->esc($r['billingcycle'] !== '' ? ucfirst($r['billingcycle']) : 'One time');
-            if (strtolower($r['billingcycle']) === 'free') {
-                $cycle .= ' <span class="swz-badge swz-badge-info" title="A free addon never produces an invoice, so it grants ONCE when the addon is activated instead of on payment">grants on activation</span>';
-            }
-            if ($r['pack_code'] !== '') {
-                $packLabel = $r['pack_name'] !== '' ? $r['pack_name'] : $r['pack_code'];
-                $mapped = '<span class="swz-badge swz-badge-info">' . $this->esc($packLabel) . '</span> '
-                    . '<span class="swz-muted">' . number_format($r['credits']) . ' credits</span>';
-            } elseif ($r['credits'] > 0) {
-                $mapped = '<span class="swz-badge swz-badge-info">' . number_format($r['credits']) . ' credits</span> '
-                    . '<span class="swz-muted">custom</span>';
-            } else {
-                $mapped = '<span class="swz-muted">&mdash;</span>';
+            $assigned = array_filter(array_map('trim', explode(',', (string) ($r['packages'] ?? ''))));
+            $cycle = $this->esc($this->cycleLabel((string) ($r['billingcycle'] ?? '')));
+            if (strtolower((string) ($r['billingcycle'] ?? '')) === 'free') {
+                $cycle .= ' ' . $this->tip('A free add-on never has an invoice, so it grants its credits once, when it is activated.');
             }
             $body .= '<tr>'
-                . '<td><span class="swz-strong">' . $this->esc($r['name']) . '</span>'
-                . ' <span class="swz-muted">#' . (int) $r['addon_id'] . '</span></td>'
+                . '<td><span class="swz-strong">' . $this->esc($r['name']) . '</span></td>'
                 . '<td>' . $cycle . '</td>'
                 . '<td>' . $this->storeBadge($r) . '</td>'
                 . '<td class="swz-num">' . count($assigned) . '</td>'
-                . '<td>' . $mapped . '</td>'
+                . '<td class="swz-num">' . ((int) $r['credits'] > 0 ? number_format((int) $r['credits']) : '&mdash;') . '</td>'
                 . '<td>' . $this->packMapCell($r, $byCode) . '</td>'
                 . '</tr>';
         }
 
-        $form = '<p class="swz-note" style="margin:0 0 10px;">Advanced view: every Product Addon in your WHMCS. '
-            . '<a href="' . $this->esc($this->link(['swarmz_action' => 'creditpacks'])) . '">Back to your packs</a>.</p>'
-            . '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'creditpacks', 'swz_all' => 1])) . '">'
+        $form = '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'creditpacks', 'swz_all' => 1])) . '">'
             . $token
             . '<input type="hidden" name="swz_packs_save" value="1" />'
-            . '<div class="swz-tablewrap"><table class="swz-table">'
-            . '<thead><tr><th>Product addon</th><th>Billing cycle</th><th>Store</th>'
-            . '<th class="swz-num">Products</th><th>Currently grants</th><th>Sells as</th></tr></thead>'
+            . '<div class="swz-card swz-tablewrap"><table class="swz-table">'
+            . '<thead><tr><th>Product add-on</th><th>Billing</th><th>In the store</th>'
+            . '<th class="swz-num">Products ' . $this->tip('How many of your products the add-on is offered with. Customers see '
+                . '&ldquo;Buy more credits&rdquo; only when their product has at least one credit add-on that is not hidden.') . '</th>'
+            . '<th class="swz-num">Credits now</th><th>Grants</th></tr></thead>'
             . '<tbody>' . $body . '</tbody>'
             . '</table></div>'
-            . '<p class="swz-note">&ldquo;Products&rdquo; is how many of your products the addon is assigned to &mdash; '
-            . 'the client-area &ldquo;buy more&rdquo; link only appears for customers whose product '
-            . 'has at least one mapped addon that is not Hidden. Pick <strong>Not a credit pack</strong> '
-            . 'to unmap an addon (a custom amount of 0 unmaps too). Credits already granted are never touched.</p>'
-            . '<p style="margin:14px 0 0;"><button type="submit" class="swz-btn" '
-            . 'style="background:#4f46e5;border-color:#4f46e5;color:#fff;font-weight:600;">Save mappings</button></p>'
+            . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary">Save</button>'
+            . '<span class="swz-p">Choose &ldquo;Nothing&rdquo; (or a custom amount of 0) to stop an add-on granting credits. '
+            . 'Credits already granted stay with the customer.</span></div>'
             . '</form>' . $this->packMapToggleScript();
 
-        return $back . $title . $intro . $notice . $form;
+        return $title . $notice . $form;
     }
 
     /**
-     * Catalog-first packs view (v1.20.0): one row per Swarmz pack — plus any
-     * mapping whose pack has left the catalog, kept visible and truthful —
-     * with the linked WHMCS addon (and its store status) or the one-click
-     * actions to get there. Custom-amount mappings render in their own small
-     * table; the by-addon table stays reachable as the advanced view.
+     * A hand-typed credit amount: a whole number of 0 or more (0 = stop
+     * granting), or null when the text is not one (blank, negative, decimal,
+     * words). The caller refuses null and keeps the mapping as it was.
+     */
+    private static function customCredits(string $raw): ?int
+    {
+        $raw = str_replace([',', ' '], '', trim($raw));
+        if ($raw === '' || !ctype_digit($raw) || strlen($raw) > 12) {
+            return null;
+        }
+        return (int) $raw;
+    }
+
+    /** One wording for an add-on's billing cycle everywhere on the page. */
+    private function cycleLabel(string $cycle): string
+    {
+        $c = strtolower(str_replace([' ', '-', '_'], '', $cycle));
+        $map = [
+            ''              => 'One time',
+            'onetime'       => 'One time',
+            'free'          => 'Free',
+            'recurring'     => 'Recurring',
+            'monthly'       => 'Monthly',
+            'quarterly'     => 'Quarterly',
+            'semiannually'  => 'Every 6 months',
+            'annually'      => 'Yearly',
+            'biennially'    => 'Every 2 years',
+            'triennially'   => 'Every 3 years',
+        ];
+        return $map[$c] ?? ucfirst($cycle);
+    }
+
+    /**
+     * The packs page (v1.20.0, reworked 1.29.0): one row per Swarmz pack
+     * (plus any mapping whose pack has left the catalog, kept visible), with
+     * the WHMCS add-on that sells it or the one-click actions to get there;
+     * then every add-on that grants credits, pack-linked or a custom amount,
+     * editable in one form. The by-add-on list stays reachable for add-ons
+     * that grant nothing yet.
      *
      * @param array<string,array<string,mixed>> $byCode       catalog packs by code
      * @param array<string,array<string,mixed>> $linkedByCode pack_code → mapped addon row
@@ -2244,9 +2375,6 @@ class Console
      */
     private function renderPackCatalogView(array $byCode, array $linkedByCode, array $customRows, array $unmappedRows, string $token): string
     {
-        $inputStyle = 'padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;';
-        $btnStyle = 'background:#4f46e5;border-color:#4f46e5;color:#fff;font-weight:600;';
-
         $codes = array_keys($byCode);
         foreach (array_keys($linkedByCode) as $code) {
             if (!isset($byCode[$code])) {
@@ -2264,25 +2392,30 @@ class Console
                 $credits = (int) $p['credits'];
                 $price = $p['price_cents'] > 0
                     ? number_format($p['price_cents'] / 100, 2) . ' ' . $this->esc($p['currency'])
-                        . ($p['cycle'] === 'monthly' ? ' /mo' : '')
                     : 'Free';
-                $cycle = $p['cycle'] === 'monthly' ? 'Monthly' : 'One time';
+                $cycle = $this->esc($this->cycleLabel($p['cycle'] === 'monthly' ? 'monthly' : 'onetime'));
             } else {
                 $name = $linked['pack_name'] !== '' ? $linked['pack_name'] : $code;
                 $credits = (int) $linked['credits'];
                 $price = '&mdash;';
-                $cycle = '<span class="swz-badge swz-badge-warn" title="This mapping points at a pack that is no longer in your Swarmz catalog. It keeps granting its cached amount.">Not in catalog</span>';
+                $cycle = '<span class="swz-badge swz-badge-warn">No longer in Swarmz</span> '
+                    . $this->tip('This add-on points at a pack that was removed from your Swarmz account. It keeps granting '
+                        . number_format($credits) . ' credits until you change it below.');
             }
 
             if ($linked) {
-                $sold = '<span class="swz-strong">' . $this->esc($linked['name']) . '</span> '
-                    . '<span class="swz-muted">#' . (int) $linked['addon_id'] . '</span> '
-                    . $this->storeBadge($linked);
-                $action = '<form method="post" style="display:inline;">' . $token
-                    . '<input type="hidden" name="swz_unlink" value="' . (int) $linked['addon_id'] . '" />'
-                    . '<button type="submit" class="swz-btn">Unlink</button></form>';
+                $sold = '<span class="swz-strong">' . $this->esc($linked['name']) . '</span> ' . $this->storeBadge($linked);
+                $action = $this->unlinkForm($linked, $token);
             } else {
-                $sold = '<span class="swz-muted">Not in WHMCS yet</span>';
+                // An add-on with the pack's name that grants a custom amount
+                // is still this pack in WHMCS: say so instead of "not sold".
+                $custom = null;
+                foreach ($customRows as $c) {
+                    if (strcasecmp((string) $c['name'], (string) $name) === 0) {
+                        $custom = $c;
+                        break;
+                    }
+                }
                 // Adoption first: an unmapped addon already named like the
                 // pack gets linked, never duplicated.
                 $match = null;
@@ -2292,75 +2425,97 @@ class Console
                         break;
                     }
                 }
-                if ($match) {
-                    $action = '<form method="post" style="display:inline;">' . $token
+                if ($custom) {
+                    $sold = '<span class="swz-strong">' . $this->esc($custom['name']) . '</span> ' . $this->storeBadge($custom)
+                        . '<div class="swz-sub2">Grants a custom amount: ' . number_format((int) $custom['credits']) . ' credits</div>';
+                    $action = '<form method="post" class="swz-inline">' . $token
+                        . '<input type="hidden" name="swz_link_pack" value="' . $this->esc($code) . '" />'
+                        . '<input type="hidden" name="swz_link_addon" value="' . (int) $custom['addon_id'] . '" />'
+                        . '<button type="submit" class="swz-btn swz-btn-sm">Use the pack amount</button></form>';
+                } elseif ($match) {
+                    $sold = 'Not sold yet';
+                    $action = '<form method="post" class="swz-inline">' . $token
                         . '<input type="hidden" name="swz_link_pack" value="' . $this->esc($code) . '" />'
                         . '<input type="hidden" name="swz_link_addon" value="' . (int) $match['addon_id'] . '" />'
-                        . '<button type="submit" class="swz-btn" style="' . $btnStyle . '">Link existing addon #' . (int) $match['addon_id'] . '</button></form>';
+                        . '<button type="submit" class="swz-btn swz-btn-sm">Link &ldquo;' . $this->esc($match['name']) . '&rdquo;</button></form>';
                 } else {
-                    $action = '<form method="post" style="display:inline;">' . $token
+                    $sold = 'Not sold yet';
+                    $action = '<form method="post" class="swz-inline">' . $token
                         . '<input type="hidden" name="swz_create_addon" value="' . $this->esc($code) . '" />'
-                        . '<button type="submit" class="swz-btn" style="' . $btnStyle . '">Create addon</button></form>';
+                        . '<button type="submit" class="swz-btn swz-btn-sm">Create add-on</button></form>';
                     if (!empty($unmappedRows)) {
-                        $opts = '<option value="">or link existing&hellip;</option>';
+                        $opts = '<option value="">Or link an add-on&hellip;</option>';
                         foreach ($unmappedRows as $u) {
-                            $opts .= '<option value="' . (int) $u['addon_id'] . '">' . $this->esc($u['name']) . ' #' . (int) $u['addon_id'] . '</option>';
+                            $opts .= '<option value="' . (int) $u['addon_id'] . '">' . $this->esc($u['name']) . '</option>';
                         }
-                        $action .= ' <form method="post" style="display:inline;">' . $token
+                        $action .= ' <form method="post" class="swz-inline">' . $token
                             . '<input type="hidden" name="swz_link_pack" value="' . $this->esc($code) . '" />'
-                            . '<select name="swz_link_addon" style="' . $inputStyle . 'max-width:180px;">' . $opts . '</select> '
-                            . '<button type="submit" class="swz-btn">Link</button></form>';
+                            . '<select name="swz_link_addon" class="swz-input swz-input-sm" aria-label="Add-on to link">' . $opts . '</select> '
+                            . '<button type="submit" class="swz-btn swz-btn-sm">Link</button></form>';
                     }
                 }
             }
 
             $body .= '<tr>'
-                . '<td><span class="swz-strong">' . $this->esc($name) . '</span> <span class="swz-muted">' . $this->esc($code) . '</span></td>'
+                . '<td><span class="swz-strong">' . $this->esc($name) . '</span></td>'
                 . '<td class="swz-num">' . number_format($credits) . '</td>'
                 . '<td>' . $price . '</td>'
                 . '<td>' . $cycle . '</td>'
                 . '<td>' . $sold . '</td>'
-                . '<td>' . $action . '</td>'
+                . '<td class="swz-right">' . $action . '</td>'
                 . '</tr>';
         }
         if ($body === '') {
-            $body = '<tr><td colspan="6"><span class="swz-muted">No packs yet.</span></td></tr>';
+            $body = '<tr><td colspan="6">No packs yet.</td></tr>';
         }
 
-        $out = '<div class="swz-tablewrap"><table class="swz-table">'
-            . '<thead><tr><th>Swarmz pack</th><th class="swz-num">Credits</th><th>Your price</th>'
-            . '<th>Billing</th><th>Sold in WHMCS as</th><th>Action</th></tr></thead>'
+        $out = $this->sectionHead('Your Swarmz packs',
+            'Packs are defined in your Swarmz partner dashboard, which decides how many credits each holds. '
+            . '<strong>Create add-on</strong> makes a hidden WHMCS add-on linked to the pack, with the price filled in: '
+            . 'check the price, then untick &ldquo;Hidden&rdquo; in WHMCS to start selling.');
+        $out .= '<div class="swz-card swz-tablewrap"><table class="swz-table">'
+            . '<thead><tr><th>Pack</th><th class="swz-num">Credits</th><th>Your cost</th>'
+            . '<th>Billing</th><th>Sold in WHMCS as</th><th></th></tr></thead>'
             . '<tbody>' . $body . '</tbody></table></div>'
-            . '<p class="swz-note">A created addon starts <strong>hidden</strong>, assigned to your Swarmz products '
-            . 'and kept off the initial order form: open <a href="configaddons.php">Setup &rarr; Products/Services '
-            . '&rarr; Product Addons</a>, check the price, and untick <strong>Hidden</strong> to start selling. '
-            . 'Sales counts appear per pack in your Swarmz dashboard.</p>';
+            . '<p class="swz-foot">New add-ons start hidden. Open <a href="configaddons.php">System Settings &rarr; Product Addons</a> '
+            . 'to check the price and untick <strong>Hidden</strong>.</p>';
 
-        if (!empty($customRows)) {
-            $rowsHtml = '';
-            foreach ($customRows as $r) {
-                $rowsHtml .= '<tr>'
-                    . '<td><span class="swz-strong">' . $this->esc($r['name']) . '</span> '
-                    . '<span class="swz-muted">#' . (int) $r['addon_id'] . '</span> ' . $this->storeBadge($r) . '</td>'
-                    . '<td class="swz-num">' . number_format($r['credits']) . ' credits</td>'
-                    . '<td>' . $this->packMapCell($r, $byCode) . '</td>'
-                    . '</tr>';
-            }
-            $out .= '<h4 style="margin:22px 0 4px;font-size:14px;">Custom amounts</h4>'
-                . '<p class="swz-note" style="margin:0 0 8px;">Addons granting a hand-typed amount instead of a catalog pack.</p>'
-                . '<form method="post">' . $token
-                . '<input type="hidden" name="swz_packs_save" value="1" />'
-                . '<div class="swz-tablewrap"><table class="swz-table">'
-                . '<thead><tr><th>Product addon</th><th class="swz-num">Currently grants</th><th>Sells as</th></tr></thead>'
-                . '<tbody>' . $rowsHtml . '</tbody></table></div>'
-                . '<p style="margin:12px 0 0;"><button type="submit" class="swz-btn" style="' . $btnStyle . '">Save</button></p>'
-                . '</form>' . $this->packMapToggleScript();
+        // Every add-on that grants credits, pack-linked or a custom amount.
+        $credited = array_merge(array_values($linkedByCode), $customRows);
+        $out .= $this->sectionHead('Add-ons that grant credits',
+            'Change what each add-on grants here. Custom amounts are numbers you type instead of a Swarmz pack, up to '
+            . number_format(CreditPacks::MAX_CUSTOM_CREDITS) . ' credits.');
+        if (empty($credited)) {
+            $out .= '<p class="swz-p">None yet. Create or link an add-on above.</p>';
+            return $out;
         }
-
-        $out .= '<p class="swz-note" style="margin-top:18px;">Need something unusual &mdash; a custom amount, or mapping '
-            . 'any addon by hand? <a href="' . $this->esc($this->link(['swarmz_action' => 'creditpacks', 'swz_all' => 1]))
-            . '">Open the advanced by-addon view</a>.</p>';
+        $rowsHtml = '';
+        foreach ($credited as $r) {
+            $rowsHtml .= '<tr>'
+                . '<td><span class="swz-strong">' . $this->esc($r['name']) . '</span></td>'
+                . '<td>' . $this->storeBadge($r) . '</td>'
+                . '<td class="swz-num">' . number_format((int) $r['credits']) . '</td>'
+                . '<td>' . $this->packMapCell($r, $byCode) . '</td>'
+                . '</tr>';
+        }
+        $out .= '<form method="post">' . $token
+            . '<input type="hidden" name="swz_packs_save" value="1" />'
+            . '<div class="swz-card swz-tablewrap"><table class="swz-table">'
+            . '<thead><tr><th>Product add-on</th><th>In the store</th><th class="swz-num">Credits now</th><th>Grants</th></tr></thead>'
+            . '<tbody>' . $rowsHtml . '</tbody></table></div>'
+            . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary">Save</button></div>'
+            . '</form>' . $this->packMapToggleScript();
         return $out;
+    }
+
+    /** "Unlink" for a pack's add-on, behind a confirmation. */
+    private function unlinkForm(array $addon, string $token): string
+    {
+        $msg = 'Stop "' . (string) $addon['name'] . '" granting credits? The add-on stays in WHMCS; credits already granted stay with customers.';
+        return '<form method="post" class="swz-inline" onsubmit="return confirm(' . $this->esc(json_encode($msg, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT)) . ');">'
+            . $token
+            . '<input type="hidden" name="swz_unlink" value="' . (int) $addon['addon_id'] . '" />'
+            . '<button type="submit" class="swz-btn swz-btn-sm">Unlink</button></form>';
     }
 
     /** Store-visibility badge for a Product Addon row (hidden/retired/showorder). */
@@ -2370,50 +2525,49 @@ class Console
             return '<span class="swz-badge swz-badge-neutral">Retired</span>';
         }
         if (!empty($r['hidden'])) {
-            return '<span class="swz-badge swz-badge-warn" title="The addon\'s Hidden checkbox is ticked — existing customers cannot buy it from the store">Hidden</span>';
+            return '<span class="swz-badge swz-badge-warn" title="Hidden is ticked in WHMCS, so customers cannot buy it">Hidden</span>';
         }
         if (!empty($r['showorder'])) {
-            return '<span class="swz-badge swz-badge-ok">In store + order form</span>';
+            return '<span class="swz-badge swz-badge-ok" title="Also offered during the first checkout">On sale, also at checkout</span>';
         }
-        return '<span class="swz-badge swz-badge-ok" title="Buyable from the client-area addon store; not offered during initial checkout (Show on Order Form is unticked)">In store</span>';
+        return '<span class="swz-badge swz-badge-ok" title="Customers can buy it from their service page">On sale</span>';
     }
 
-    /** The "Sells as" select + custom-amount input for one addon row. */
+    /** The "Grants" select + custom-amount input for one add-on row. */
     private function packMapCell(array $r, array $byCode): string
     {
         $id = (int) $r['addon_id'];
         $isCustom = $r['credits'] > 0 && $r['pack_code'] === '';
-        $opts = '<option value="">Not a credit pack</option>';
+        $opts = '<option value="">Nothing (not a credit pack)</option>';
         foreach ($byCode as $code => $p) {
             $selAttr = ($r['pack_code'] === $code) ? ' selected' : '';
-            $label = $p['name'] . ' — ' . number_format($p['credits']) . ' credits'
-                . ($p['cycle'] === 'monthly' ? ' (monthly)' : ' (one-time)');
+            $label = 'Pack: ' . $p['name'] . ' (' . number_format($p['credits']) . ', '
+                . strtolower($this->cycleLabel($p['cycle'] === 'monthly' ? 'monthly' : 'onetime')) . ')';
             $opts .= '<option value="code:' . $this->esc($code) . '"' . $selAttr . '>'
                 . $this->esc($label) . '</option>';
         }
         if ($r['pack_code'] !== '' && !isset($byCode[$r['pack_code']])) {
-            // Mapped to a pack the catalog no longer lists (archived, or the
-            // catalog is unreachable): keep it selectable + truthful.
-            $label = ($r['pack_name'] !== '' ? $r['pack_name'] : $r['pack_code'])
-                . ' — ' . number_format($r['credits']) . ' credits (not in your Swarmz catalog)';
+            // Mapped to a pack the catalog no longer lists (removed, or the
+            // catalog is unreachable): keep it selectable and say so.
+            $label = 'Pack: ' . ($r['pack_name'] !== '' ? $r['pack_name'] : $r['pack_code'])
+                . ' (' . number_format($r['credits']) . ', no longer in Swarmz)';
             $opts .= '<option value="code:' . $this->esc($r['pack_code']) . '" selected>'
                 . $this->esc($label) . '</option>';
         }
-        $opts .= '<option value="custom"' . ($isCustom ? ' selected' : '') . '>Custom amount&hellip;</option>';
-        return '<select name="swz_pack_map[' . $id . ']" data-swz-addon="' . $id . '" '
-            . 'style="max-width:250px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;">'
+        $opts .= '<option value="custom"' . ($isCustom ? ' selected' : '') . '>A custom amount&hellip;</option>';
+        return '<span class="swz-mapcell"><select name="swz_pack_map[' . $id . ']" data-swz-addon="' . $id . '" class="swz-input swz-input-sm" '
+            . 'aria-label="' . $this->esc('What ' . $r['name'] . ' grants') . '">'
             . $opts . '</select> '
-            . '<input type="number" min="0" max="' . CreditPacks::MAX_CUSTOM_CREDITS . '" step="1" name="swz_pack_credits[' . $id . ']" '
+            . '<input type="text" inputmode="numeric" name="swz_pack_credits[' . $id . ']" '
             . 'value="' . ($isCustom ? (int) $r['credits'] : '') . '" placeholder="credits" '
-            . 'style="width:100px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;'
-            . 'text-align:right;' . ($isCustom ? '' : 'display:none;') . '" />';
+            . 'aria-label="Credits" class="swz-input swz-input-sm swz-input-num"' . ($isCustom ? '' : ' style="display:none;"') . ' /></span>';
     }
 
     /** Toggles the custom-credits input next to each mapping select. */
     private function packMapToggleScript(): string
     {
         return '<script>document.querySelectorAll("select[data-swz-addon]").forEach(function(s){'
-            . 'var input=s.parentNode.querySelector("input[type=number]");'
+            . 'var input=s.parentNode.querySelector("input[name^=swz_pack_credits]");'
             . 'var sync=function(){if(input){input.style.display=s.value==="custom"?"":"none";}};'
             . 's.addEventListener("change",sync);sync();});</script>';
     }
@@ -2436,8 +2590,8 @@ class Console
             $existing = Capsule::table('tbladdons')->where('name', $pack['name'])->first(['id']);
             if ($existing) {
                 CreditPacks::set((int) $existing->id, (int) $pack['credits'], $code, $pack['name']);
-                return ['success', 'An addon named &ldquo;' . $this->esc($pack['name'])
-                    . '&rdquo; already existed &mdash; linked it instead of creating a duplicate.'];
+                return ['success', 'An add-on named &ldquo;' . $this->esc($pack['name'])
+                    . '&rdquo; already existed, so it was linked instead of making a second one.'];
             }
 
             $pids = [];
@@ -2466,7 +2620,7 @@ class Console
                 $addonId = (int) Capsule::table('tbladdons')->insertGetId($data);
             }
             if ($addonId <= 0) {
-                return ['danger', 'WHMCS did not return an id for the new addon &mdash; nothing linked.'];
+                return ['danger', 'WHMCS did not confirm the new add-on, so nothing was linked.'];
             }
 
             // Price rows per currency: the pack price lands in the default
@@ -2502,13 +2656,13 @@ class Console
             }
 
             CreditPacks::set($addonId, (int) $pack['credits'], $code, $pack['name']);
-            return ['success', 'Draft addon <strong>#' . $addonId . ' ' . $this->esc($pack['name'])
-                . '</strong> created and linked &mdash; hidden until you finish it. '
-                . '<a href="configaddons.php">Open Product Addons</a>, check the price'
-                . (empty($pids) ? ', assign it to your Swarmz product' : '')
+            return ['success', 'Add-on <strong>' . $this->esc($pack['name'])
+                . '</strong> created and linked. It is hidden until you finish it: '
+                . '<a href="configaddons.php?action=manage&amp;id=' . $addonId . '">open it in WHMCS</a>, check the price'
+                . (empty($pids) ? ', choose your Swarmz products' : '')
                 . ', and untick <strong>Hidden</strong> to start selling.'];
         } catch (\Throwable $e) {
-            return ['danger', 'Could not create the addon: ' . $this->esc($e->getMessage())];
+            return ['danger', 'The add-on could not be created: ' . $this->esc($this->scrub($e->getMessage()))];
         }
     }
 
@@ -2569,30 +2723,294 @@ class Console
     }
 
     /**
-     * "Checkout flow" chooser on the Appearance page — how the client-area
-     * packs popup checks out. One radio card per flow; the value drives
-     * swarmz_buypack()'s handoff.
+     * "Settings" page (1.29.0): every console setting that is not part of a
+     * Prompt Box or Credit packs workflow, in one form with one Save:
+     * what customers see, how their service panel looks, and the advanced
+     * meter secret. The API key and API Base URL stay on WHMCS's own addon
+     * Configure screen and are only summarised here (the key is never
+     * printed). Every value keeps its tbladdonmodules row and key, so what
+     * was saved before (here, on the old Appearance page, or on the
+     * Configure screen up to 1.28.0) is what this page shows.
+     * swarmz_action=appearance opens this page too.
      */
-    private function renderCheckoutFlowSection(): string
+    private function renderSettings(): string
     {
-        $cur = \WHMCS\Module\Server\Swarmz\Helpers::checkoutFlow();
+        $keys = [
+            Settings::BUTTON_LABEL, Settings::CREDIT_TERM, Settings::SUPPORT_URL, Settings::METER_SECRET,
+            Settings::CLIENT_THEME, Settings::COLOR_SCHEME, Settings::ACCENT_COLOR, Settings::CHECKOUT_FLOW,
+        ];
+        $saved = '';
+        $notes = [];
+        $posted = null;
+        $mayConfigure = $this->mayConfigureAddons();
+        if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_settings_save'])) {
+            $this->requireAdminToken();
+            $post = [
+                'label'              => $_POST['swz_label'] ?? '',
+                'term'               => $_POST['swz_term'] ?? '',
+                'support'            => $_POST['swz_support'] ?? '',
+                'theme'              => $_POST['swz_theme'] ?? '',
+                'scheme'             => $_POST['swz_scheme'] ?? '',
+                'hex'                => $_POST['swz_hex'] ?? '',
+                'flow'               => $_POST['swz_flow'] ?? '',
+                'meter_secret'       => $_POST['swz_meter_secret'] ?? '',
+                'meter_secret_clear' => $_POST['swz_meter_secret_clear'] ?? '',
+            ];
+            $clean = Settings::cleanGeneral($post, $this->savedSettings($keys), $mayConfigure);
+            foreach ($clean['values'] as $k => $v) {
+                $this->saveAddonSetting($k, $v);
+            }
+            $notes = $clean['notes'];
+            // A refused support link or colour is shown as typed, next to
+            // its note, so the admin can correct it.
+            $posted = $post;
+            $locked = $notes['locked'] ?? '';
+            unset($notes['locked']);
+            if ($locked !== '') {
+                $saved = $this->notice('warning', 'Saved the layout, colour and checkout. ' . $locked);
+            } elseif (empty($notes)) {
+                $saved = $this->notice('success', 'Saved. Customers see the changes on their next page load.');
+            } else {
+                $saved = $this->notice('warning', 'Saved, but not everything as typed. The fields below say what changed.');
+            }
+        }
+        $cur = $this->savedSettings($keys);
+
+        $out = $this->pageHead('Settings', 'Everything here is stored with the addon in WHMCS. Your API key stays on the addon&rsquo;s Configure screen.');
+        $out .= $saved;
+
+        // ---- Connection (read-only here) ----
+        $c = $this->connection('current_month');
+        if ($c['nokey']) {
+            $state = '<span class="swz-badge swz-badge-warn">No key</span>';
+            $keyText = 'Not entered yet';
+        } else {
+            $state = $c['ok'] ? '<span class="swz-badge swz-badge-ok">Connected</span>' : '<span class="swz-badge swz-badge-bad">Not working</span>';
+            $keyText = $this->maskKey($this->apiKey);
+        }
+        $out .= $this->sectionHead('Connection', 'Change these on WHMCS&rsquo;s own addon screen: System Settings &rarr; Addon Modules &rarr; '
+            . 'Swarmz Reseller Console &rarr; Configure.',
+            '<a class="swz-btn" href="configaddonmods.php#swarmz">Change in WHMCS</a>');
+        $out .= '<div class="swz-card swz-dl">'
+            . '<div class="swz-dl-row"><div class="swz-dl-k">State</div><div class="swz-dl-v">' . $state
+            . (!$c['nokey'] && !$c['ok'] ? ' ' . $this->esc($c['error']) : '')
+            . ' &nbsp;<a href="' . $this->esc($this->link(['swarmz_action' => 'testconn'])) . '">Test again</a></div></div>'
+            . '<div class="swz-dl-row"><div class="swz-dl-k">API key</div><div class="swz-dl-v">' . $this->esc($keyText) . '</div></div>'
+            . '<div class="swz-dl-row"><div class="swz-dl-k">API Base URL</div><div class="swz-dl-v"><code>' . $this->esc($this->baseUrl) . '</code>'
+            . ($this->baseUrl === 'https://api.swarmz.net' ? ' (the standard address)' : '') . '</div></div>'
+            . '</div>';
+
+        $token = $this->adminFormToken();
+        // A refused value is shown as typed (next to its note); everything
+        // else shows what is saved.
+        $val = function (string $field, string $settingKey) use ($posted, $cur, $notes): string {
+            if ($posted !== null && isset($notes[$field]) && isset($posted[$field]) && is_scalar($posted[$field])) {
+                return (string) $posted[$field];
+            }
+            return (string) ($cur[$settingKey] ?? '');
+        };
+
+        $out .= '<form method="post" class="swz-settings" action="' . $this->esc($this->link(['swarmz_action' => 'settings'])) . '">'
+            . $token
+            . '<input type="hidden" name="swz_settings_save" value="1" />';
+
+        // ---- What customers see ----
+        $out .= $this->sectionHead('What customers see', 'Shown on the customer&rsquo;s service page in your client area. '
+            . 'Customers never see the Swarmz name.');
+        // Admins without WHMCS's "Configure Addon Modules" permission see
+        // these fields but cannot change them (the server ignores them too).
+        $ro = $mayConfigure ? '' : ' disabled="disabled"';
+        $roLine = $mayConfigure ? '' : $this->notice('info', 'Only an admin with WHMCS&rsquo;s &ldquo;Configure Addon Modules&rdquo; permission '
+            . '(System Settings &rarr; Administrator Roles) can change the button label, the name for credits, the support link '
+            . 'and the meter cron secret.');
+        $out .= $roLine;
+        $out .= '<div class="swz-card swz-form"><div class="swz-form-grid">'
+            . $this->field('Editor button label',
+                '<input type="text" name="swz_label" class="swz-input" maxlength="80" value="' . $this->esc($val('label', Settings::BUTTON_LABEL)) . '" placeholder="Open AI Editor"' . $ro . ' />',
+                'The button that opens the editor. Leave empty for &ldquo;Open AI Editor&rdquo;.', $this->fieldNote($notes, 'label'))
+            . $this->field('Name for credits',
+                '<input type="text" name="swz_term" class="swz-input" maxlength="60" value="' . $this->esc($val('term', Settings::CREDIT_TERM)) . '" placeholder="credits"' . $ro . ' />',
+                'What credits are called, for example &ldquo;build credits&rdquo; or &ldquo;tokens&rdquo;. Leave empty for &ldquo;credits&rdquo;.',
+                $this->fieldNote($notes, 'term'))
+            . $this->field('Support link (optional)',
+                '<input type="text" name="swz_support" class="swz-input" value="' . $this->esc($val('support', Settings::SUPPORT_URL)) . '" placeholder="https://example.com/support"' . $ro . ' />',
+                'Adds a &ldquo;Get help&rdquo; link to the service page. Must start with https:// or http://.',
+                $this->fieldNote($notes, 'support'))
+            . '</div></div>';
+
+        // ---- Service panel look ----
+        $out .= $this->renderLookSection($cur, $notes, $posted);
+        $out .= $this->renderCheckoutFlowSection((string) ($cur[Settings::CHECKOUT_FLOW] ?? ''), $notes);
+
+        // ---- Advanced ----
+        $hasSecret = trim((string) ($cur[Settings::METER_SECRET] ?? '')) !== '';
+        $out .= $this->sectionHead('Advanced');
+        $out .= '<div class="swz-card swz-form"><div class="swz-form-grid">'
+            . $this->field('Meter cron secret (optional)',
+                '<input type="password" name="swz_meter_secret" class="swz-input" value="" autocomplete="new-password" placeholder="'
+                . ($hasSecret ? ($mayConfigure ? 'Saved. Type a new one to replace it' : 'Saved') : 'Not set') . '"' . $ro . ' />'
+                . ($hasSecret && $mayConfigure ? '<label class="swz-check"><input type="checkbox" name="swz_meter_secret_clear" value="1" /><span>Remove the saved secret</span></label>' : ''),
+                'Only if Swarmz support gave you one. With it, WHMCS&rsquo;s daily cron also asks Swarmz to bring usage figures up to date. '
+                . 'The saved secret is never shown; leave the field empty to keep it.',
+                $this->fieldNote($notes, 'meter_secret'))
+            . '</div></div>';
+
+        $out .= '<div class="swz-savebar"><button type="submit" class="swz-btn swz-btn-primary">Save settings</button></div>'
+            . '</form>'
+            . '<script>function swzSel(i){var n=i.closest(".swz-themes").querySelectorAll(".swz-theme");for(var k=0;k<n.length;k++){n[k].classList.remove("swz-on");}i.closest(".swz-theme").classList.add("swz-on");}'
+            . 'function swzSelSwatch(i){var n=i.closest(".swz-swatches").querySelectorAll(".swz-swatch");for(var k=0;k<n.length;k++){n[k].classList.remove("swz-on");}i.closest(".swz-swatch").classList.add("swz-on");}</script>';
+        return $out;
+    }
+
+    /**
+     * Whether the signed-in admin has WHMCS's "Configure Addon Modules"
+     * permission: the permission WHMCS's own addon Configure screen
+     * requires. Asked through the admin user (WHMCS 8 and 9), else through
+     * WHMCS's checkPermission(); when neither can answer, the answer is no.
+     */
+    private function mayConfigureAddons(): bool
+    {
+        try {
+            if (class_exists('\WHMCS\User\Admin') && method_exists('\WHMCS\User\Admin', 'getAuthenticatedUser')) {
+                $admin = \WHMCS\User\Admin::getAuthenticatedUser();
+                if (is_object($admin) && method_exists($admin, 'hasPermission')) {
+                    return (bool) $admin->hasPermission('Configure Addon Modules');
+                }
+            }
+        } catch (\Throwable $e) {
+            // fall through to the older function
+        }
+        try {
+            if (function_exists('checkPermission')) {
+                return (bool) checkPermission('Configure Addon Modules', true);
+            }
+        } catch (\Throwable $e) {
+            // no answer: refuse
+        }
+        return false;
+    }
+
+    /** "sk_live_…a1b2": the kind of key and its last four characters, never more. */
+    private function maskKey(string $key): string
+    {
+        $key = trim($key);
+        $prefix = preg_match('/^(sk_[a-z]+_)/', $key, $m) ? $m[1] : '';
+        // Short (test) keys show no characters at all beyond their kind.
+        $tail = strlen($key) >= 24 ? substr($key, -4) : '';
+        return 'Saved: ' . $prefix . '…' . $tail;
+    }
+
+    /**
+     * Layout cards and accent colour of the customer's service panel (the
+     * former Appearance page). Field names are unchanged: swz_theme,
+     * swz_scheme, swz_hex.
+     *
+     * @param array<string,string> $cur
+     * @param array<string,string> $notes
+     */
+    private function renderLookSection(array $cur, array $notes, ?array $posted): string
+    {
+        $curTheme = strtolower(trim((string) ($cur[Settings::CLIENT_THEME] ?? '')));
+        if (!in_array($curTheme, \WHMCS\Module\Server\Swarmz\Helpers::CLIENT_THEMES, true)) {
+            $curTheme = 'classic';
+        }
+        $curScheme = strtolower(trim((string) ($cur[Settings::COLOR_SCHEME] ?? '')));
+        if ($curScheme !== 'theme' && !isset(\WHMCS\Module\Server\Swarmz\Helpers::ACCENT_SCHEMES[$curScheme])) {
+            $curScheme = 'theme';
+        }
+        $curHexRaw = trim((string) ($cur[Settings::ACCENT_COLOR] ?? ''));
+        $curHex = preg_match('/^#?[0-9a-fA-F]{6}$/', $curHexRaw) ? ('#' . ltrim($curHexRaw, '#')) : '';
+        $hexShown = ($posted !== null && isset($notes['hex']) && is_scalar($posted['hex'])) ? (string) $posted['hex'] : $curHex;
+
+        // Mini previews: small drawings per layout (inline CSS only).
+        $previews = [
+            'classic' => '<div style="padding:9px;"><div style="height:22px;border:1px solid #ddd;border-radius:5px;background:#f6f6f7;margin-bottom:7px;"></div><div style="display:flex;gap:6px;">' . str_repeat('<div style="flex:1;height:44px;border:1px solid #e2e2e6;border-radius:5px;background:#fff;"></div>', 3) . '</div></div>',
+            'swarmz' => '<div style="padding:9px;"><div style="height:22px;border:1px solid #e5e5ea;border-left:3px solid #f97316;border-radius:3px;background:#fff;margin-bottom:7px;"></div><div style="display:flex;gap:6px;">' . str_repeat('<div style="flex:1;height:44px;border:1px solid #e9e9ee;border-radius:4px;background:#fff;"></div>', 3) . '</div></div>',
+            'cupertino' => '<div style="padding:9px;text-align:center;"><div style="height:26px;border-radius:9px;background:#ededf0;margin-bottom:7px;"></div><div style="display:flex;gap:7px;">' . str_repeat('<div style="flex:1;height:40px;border-radius:11px;background:#ededf0;"></div>', 2) . '</div></div>',
+            'pulse' => '<div style="padding:9px;"><div style="height:24px;border-radius:7px;background:linear-gradient(115deg,#f97316,#c2410c);margin-bottom:7px;"></div><div style="display:flex;gap:6px;"><div style="flex:2;height:40px;border-radius:7px;background:#fff4ec;border:1px solid #fcd9bd;"></div><div style="flex:1;height:40px;border-radius:7px;background:#fff;border:1px solid #eee;"></div></div></div>',
+            'carbon' => '<div style="padding:9px;background:#101214;height:100%;"><div style="height:16px;border-bottom:1px solid #2a2e33;margin-bottom:7px;"></div>' . str_repeat('<div style="height:12px;background:#171a1d;border:1px solid #23272c;border-radius:3px;margin-bottom:5px;"></div>', 3) . '</div>',
+            'editorial' => '<div style="padding:11px 12px;"><div style="height:2px;background:#333;margin-bottom:9px;"></div><div style="display:flex;gap:12px;">' . str_repeat('<div style="flex:1;"><div style="height:5px;background:#e6e6e9;margin-bottom:7px;"></div><div style="font-family:Georgia,serif;font-size:19px;color:#444;">12</div></div>', 3) . '</div></div>',
+        ];
+        $names = [
+            'classic' => 'Classic', 'swarmz' => 'Swarmz', 'cupertino' => 'Cupertino', 'pulse' => 'Pulse',
+            'carbon' => 'Carbon', 'editorial' => 'Editorial',
+        ];
+        $blurbs = [
+            'classic' => 'The quiet default. Plain cards that suit every WHMCS theme.',
+            'swarmz' => 'Flat and precise, with thin borders.',
+            'cupertino' => 'Soft, rounded and centred.',
+            'pulse' => 'A coloured header and a large balance card.',
+            'carbon' => 'A dark panel with compact rows.',
+            'editorial' => 'No boxes: large numbers and thin rules.',
+        ];
+
+        $cards = '';
+        foreach (\WHMCS\Module\Server\Swarmz\Helpers::CLIENT_THEMES as $t) {
+            $on = $t === $curTheme ? ' swz-on' : '';
+            $cards .= '<label class="swz-theme' . $on . '">'
+                . '<input type="radio" name="swz_theme" value="' . $this->esc($t) . '"' . ($t === $curTheme ? ' checked' : '') . ' onchange="swzSel(this)" />'
+                . '<div class="swz-prev">' . ($previews[$t] ?? '') . '</div>'
+                . '<p class="swz-theme-name">' . $this->esc($names[$t] ?? ucfirst($t)) . '</p>'
+                . '<p class="swz-theme-desc">' . ($blurbs[$t] ?? '') . '</p>'
+                . '</label>';
+        }
+
+        $schemes = ['theme' => ''] + \WHMCS\Module\Server\Swarmz\Helpers::ACCENT_SCHEMES;
+        $schemeNames = ['theme' => 'The layout&rsquo;s own colour', 'mono' => 'Black', 'orange' => 'Orange', 'green' => 'Green',
+            'red' => 'Red', 'blue' => 'Blue', 'pink' => 'Pink'];
+        $swatches = '';
+        foreach ($schemes as $name => $hex) {
+            $on = $name === $curScheme ? ' swz-on' : '';
+            $bg = $name === 'theme'
+                ? 'background:conic-gradient(#f97316,#3b82f6,#16a34a,#ec4899,#f97316);'
+                : 'background:' . $this->esc($hex) . ';';
+            $label = $schemeNames[$name] ?? $this->esc($name);
+            $swatches .= '<label class="swz-swatch' . $on . '" style="' . $bg . '" title="' . $label . '">'
+                . '<input type="radio" name="swz_scheme" value="' . $this->esc($name) . '"' . ($name === $curScheme ? ' checked' : '') . ' onchange="swzSelSwatch(this)" aria-label="' . $label . '" />'
+                . '</label>';
+        }
+
+        return $this->sectionHead('Service panel look', 'How the Swarmz panel on the customer&rsquo;s service page looks. '
+                . 'Customers see a change on their next page load.')
+            . '<div class="swz-card swz-form">'
+            . '<div class="swz-label">Layout</div>'
+            . '<div class="swz-themes">' . $cards . '</div>'
+            . $this->fieldNote($notes, 'theme')
+            . '<div class="swz-label" style="margin-top:20px;">Accent colour</div>'
+            . '<div class="swz-swatches">' . $swatches
+            . '<label class="swz-hexwrap"><span>Or a colour code</span>'
+            . '<input class="swz-input swz-hex" type="text" name="swz_hex" value="' . $this->esc($hexShown) . '" placeholder="#7c3aed" maxlength="7" /></label></div>'
+            . '<p class="swz-hint">A colour code, when filled in, is used instead of the dots.</p>'
+            . $this->fieldNote($notes, 'scheme') . $this->fieldNote($notes, 'hex')
+            . '</div>';
+    }
+
+    /**
+     * How the client-area "Buy more credits" popup checks out a pack. One
+     * radio card per flow; the value drives swarmz_buypack()'s handoff.
+     * Field name unchanged: swz_flow.
+     */
+    private function renderCheckoutFlowSection(string $saved, array $notes): string
+    {
+        $cur = in_array($saved, \WHMCS\Module\Server\Swarmz\Helpers::CHECKOUT_FLOWS, true) ? $saved : 'invoice';
         $flows = [
-            'invoice' => ['Direct to invoice', 'The module places the order and the customer pays the invoice. Works with every theme and order form; free packs complete instantly. Recommended.'],
-            'standard' => ['Standard WHMCS cart', 'Classic cart deep link (cart.php). For stock WHMCS order forms. Themed order forms may reroute it.'],
-            'lagom' => ['Lagom Smart Order Form', 'Sends customers to Lagom&rsquo;s addon store page to pick the pack and check out in Lagom&rsquo;s own flow (Lagom has no per-addon link).'],
+            'invoice'  => ['Straight to the invoice', 'The module places the order and the customer pays the invoice. Works with every theme and order form; free packs complete at once. Recommended.'],
+            'standard' => ['WHMCS cart', 'A link into the standard WHMCS cart (cart.php), for the stock order forms. Some themed order forms send it elsewhere.'],
+            'lagom'    => ['Lagom order form', 'Opens Lagom&rsquo;s add-on page, where the customer picks the pack and checks out in Lagom&rsquo;s own flow.'],
         ];
         $cards = '';
         foreach ($flows as $key => $info) {
             $on = $key === $cur ? ' swz-on' : '';
-            $cards .= '<label class="swz-theme' . $on . '" style="min-height:auto;">'
+            $cards .= '<label class="swz-theme swz-theme-flat' . $on . '">'
                 . '<input type="radio" name="swz_flow" value="' . $this->esc($key) . '"' . ($key === $cur ? ' checked' : '') . ' onchange="swzSel(this)" />'
-                . '<p class="swz-theme-name" style="margin-top:0;">' . $info[0] . '</p>'
+                . '<p class="swz-theme-name">' . $info[0] . '</p>'
                 . '<p class="swz-theme-desc">' . $info[1] . '</p>'
                 . '</label>';
         }
-        return '<div class="swz-section"><h3 class="swz-section-title">Checkout flow</h3>'
-            . '<p class="swz-section-sub">How the &ldquo;Buy more&rdquo; popup checks out a pack. Pick the one matching your order form.</p>'
-            . '<div class="swz-themes">' . $cards . '</div></div>';
+        return $this->sectionHead('Buying credit packs', 'How the &ldquo;Buy more credits&rdquo; popup on the service page checks out. '
+                . 'Pick the one that matches your order form.')
+            . '<div class="swz-card swz-form"><div class="swz-themes swz-themes-3">' . $cards . '</div>'
+            . $this->fieldNote($notes, 'flow') . '</div>';
     }
 
     /**
@@ -2607,116 +3025,8 @@ class Console
                 ['value' => $value]
             );
         } catch (\Throwable $e) {
-            // Surface nothing — the page re-reads and shows the real state.
+            // Surface nothing: the page reads the setting again and shows the real state.
         }
-    }
-
-    /**
-     * "Appearance" page — how the customer-facing service panel looks.
-     * Theme cards with live-ish CSS previews, six accent schemes, and an
-     * optional custom hex. Saves to the same settings the template reads.
-     */
-    private function renderAppearance(): string
-    {
-        $back = '<div class="swz-toolbar"><div class="swz-tabs"></div><div class="swz-actions">'
-            . '<a class="swz-btn" href="' . $this->esc($this->link([])) . '">&larr; Back to dashboard</a>'
-            . '</div></div>';
-        $title = '<h3 class="swz-section-title">Appearance</h3>';
-
-        $saved = '';
-        if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_appearance_save'])) {
-            $this->requireAdminToken();
-            $theme = strtolower(trim((string) ($_POST['swz_theme'] ?? 'classic')));
-            if (!in_array($theme, \WHMCS\Module\Server\Swarmz\Helpers::CLIENT_THEMES, true)) {
-                $theme = 'classic';
-            }
-            $scheme = strtolower(trim((string) ($_POST['swz_scheme'] ?? 'theme')));
-            if ($scheme !== 'theme' && !isset(\WHMCS\Module\Server\Swarmz\Helpers::ACCENT_SCHEMES[$scheme])) {
-                $scheme = 'theme';
-            }
-            $hex = trim((string) ($_POST['swz_hex'] ?? ''));
-            $hex = preg_match('/^#?[0-9a-fA-F]{6}$/', $hex) ? ('#' . ltrim($hex, '#')) : '';
-            $flow = strtolower(trim((string) ($_POST['swz_flow'] ?? 'invoice')));
-            if (!in_array($flow, \WHMCS\Module\Server\Swarmz\Helpers::CHECKOUT_FLOWS, true)) {
-                $flow = 'invoice';
-            }
-            $this->saveAddonSetting('Client Theme', $theme);
-            $this->saveAddonSetting('Color Scheme', $scheme);
-            $this->saveAddonSetting('Accent Color', $hex);
-            $this->saveAddonSetting('Checkout Flow', $flow);
-            $saved = $this->notice('success', 'Saved. Your customers see the new look on their next page load.');
-        }
-
-        $curTheme = \WHMCS\Module\Server\Swarmz\Helpers::clientTheme();
-        $curScheme = strtolower(trim((string) \WHMCS\Module\Server\Swarmz\Helpers::addonSetting('Color Scheme', 'theme')));
-        if ($curScheme !== 'theme' && !isset(\WHMCS\Module\Server\Swarmz\Helpers::ACCENT_SCHEMES[$curScheme])) {
-            $curScheme = 'theme';
-        }
-        $curHexRaw = trim((string) \WHMCS\Module\Server\Swarmz\Helpers::addonSetting('Accent Color', ''));
-        $curHex = preg_match('/^#?[0-9a-fA-F]{6}$/', $curHexRaw) ? ('#' . ltrim($curHexRaw, '#')) : '';
-
-        $intro = '<p class="swz-lede">How the service panel looks to <strong>your customers</strong>. '
-            . 'Pick a layout, then an accent color &mdash; changes apply instantly, no files to edit.</p>';
-
-        // Mini previews: tiny hand-drawn mocks per theme (pure inline CSS).
-        $previews = [
-            'classic' => '<div style="padding:9px;"><div style="height:22px;border:1px solid #ddd;border-radius:5px;background:#f6f6f7;margin-bottom:7px;"></div><div style="display:flex;gap:6px;">' . str_repeat('<div style="flex:1;height:44px;border:1px solid #e2e2e6;border-radius:5px;background:#fff;"></div>', 3) . '</div></div>',
-            'swarmz' => '<div style="padding:9px;"><div style="height:22px;border:1px solid #e5e5ea;border-left:3px solid #f97316;border-radius:3px;background:#fff;margin-bottom:7px;"></div><div style="display:flex;gap:6px;">' . str_repeat('<div style="flex:1;height:44px;border:1px solid #e9e9ee;border-radius:4px;background:#fff;"></div>', 3) . '</div></div>',
-            'cupertino' => '<div style="padding:9px;text-align:center;"><div style="height:26px;border-radius:9px;background:#ededf0;margin-bottom:7px;"></div><div style="display:flex;gap:7px;">' . str_repeat('<div style="flex:1;height:40px;border-radius:11px;background:#ededf0;"></div>', 2) . '</div></div>',
-            'pulse' => '<div style="padding:9px;"><div style="height:24px;border-radius:7px;background:linear-gradient(115deg,#f97316,#c2410c);margin-bottom:7px;"></div><div style="display:flex;gap:6px;"><div style="flex:2;height:40px;border-radius:7px;background:#fff4ec;border:1px solid #fcd9bd;"></div><div style="flex:1;height:40px;border-radius:7px;background:#fff;border:1px solid #eee;"></div></div></div>',
-            'carbon' => '<div style="padding:9px;background:#101214;height:100%;"><div style="height:16px;border-bottom:1px solid #2a2e33;margin-bottom:7px;"></div>' . str_repeat('<div style="height:12px;background:#171a1d;border:1px solid #23272c;border-radius:3px;margin-bottom:5px;"></div>', 3) . '</div>',
-            'editorial' => '<div style="padding:11px 12px;"><div style="height:2px;background:#333;margin-bottom:9px;"></div><div style="display:flex;gap:12px;">' . str_repeat('<div style="flex:1;"><div style="height:5px;background:#e6e6e9;margin-bottom:7px;"></div><div style="font-family:Georgia,serif;font-size:19px;color:#444;">12</div></div>', 3) . '</div></div>',
-        ];
-        $blurbs = [
-            'classic' => 'The quiet default. Neutral cards, works with every WHMCS theme.',
-            'swarmz' => 'Flat and precise, hairline borders &mdash; like the Swarmz dashboard.',
-            'cupertino' => 'Soft and rounded, centered hero &mdash; Apple-style calm.',
-            'pulse' => 'A bold color hero and a featured balance card. High energy.',
-            'carbon' => 'A sleek dark panel with dense console rows. Very techy.',
-            'editorial' => 'No boxes at all &mdash; typographic, airy, hairline rules.',
-        ];
-
-        $cards = '';
-        foreach (\WHMCS\Module\Server\Swarmz\Helpers::CLIENT_THEMES as $t) {
-            $on = $t === $curTheme ? ' swz-on' : '';
-            $cards .= '<label class="swz-theme' . $on . '">'
-                . '<input type="radio" name="swz_theme" value="' . $this->esc($t) . '"' . ($t === $curTheme ? ' checked' : '') . ' onchange="swzSel(this)" />'
-                . '<div class="swz-prev">' . ($previews[$t] ?? '') . '</div>'
-                . '<p class="swz-theme-name">' . $this->esc(ucfirst($t)) . '</p>'
-                . '<p class="swz-theme-desc">' . ($blurbs[$t] ?? '') . '</p>'
-                . '</label>';
-        }
-
-        $schemes = ['theme' => ''] + \WHMCS\Module\Server\Swarmz\Helpers::ACCENT_SCHEMES;
-        $swatches = '';
-        foreach ($schemes as $name => $hex) {
-            $on = $name === $curScheme ? ' swz-on' : '';
-            $bg = $name === 'theme'
-                ? 'background:conic-gradient(#f97316,#3b82f6,#16a34a,#ec4899,#f97316);'
-                : 'background:' . $this->esc($hex) . ';';
-            $swatches .= '<label class="swz-swatch' . $on . '" style="' . $bg . '" title="' . $this->esc($name) . '">'
-                . '<input type="radio" name="swz_scheme" value="' . $this->esc($name) . '"' . ($name === $curScheme ? ' checked' : '') . ' onchange="swzSelSwatch(this)" />'
-                . '</label>';
-        }
-
-        $token = $this->adminFormToken();
-        $form = '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'appearance'])) . '">'
-            . $token
-            . '<input type="hidden" name="swz_appearance_save" value="1" />'
-            . '<div class="swz-section"><h3 class="swz-section-title">Layout</h3>'
-            . '<p class="swz-section-sub">Each one is a different composition, not just colors.</p>'
-            . '<div class="swz-themes">' . $cards . '</div></div>'
-            . '<div class="swz-section"><h3 class="swz-section-title">Accent</h3>'
-            . '<p class="swz-section-sub">The rainbow dot lets each layout use its own default. Or type an exact brand color &mdash; it wins over the dots.</p>'
-            . '<div class="swz-swatches">' . $swatches
-            . '<input class="swz-hex" type="text" name="swz_hex" value="' . $this->esc($curHex) . '" placeholder="#7c3aed" maxlength="7" /></div></div>'
-            . $this->renderCheckoutFlowSection()
-            . '<button type="submit" class="swz-save">Save appearance</button>'
-            . '</form>'
-            . '<script>function swzSel(i){var n=i.closest(".swz-themes").querySelectorAll(".swz-theme");for(var k=0;k<n.length;k++){n[k].classList.remove("swz-on");}i.closest(".swz-theme").classList.add("swz-on");}'
-            . 'function swzSelSwatch(i){var n=i.closest(".swz-swatches").querySelectorAll(".swz-swatch");for(var k=0;k<n.length;k++){n[k].classList.remove("swz-on");}i.closest(".swz-swatch").classList.add("swz-on");}</script>';
-
-        return $back . $title . $intro . $saved . $form;
     }
 
     /**
@@ -2745,77 +3055,204 @@ class Console
     }
 
     /**
-     * Self-contained inline stylesheet (no external fonts/CSS — must render
-     * standalone inside the WHMCS admin theme).
-     *
-     * Palette (deliberately restrained): near-black/gray ink on white with
-     * hairline borders; ONE accent (#4f46e5, the Swarmz indigo) reserved for
-     * links and the active period tab. Status pills stay semantic but muted
-     * (tinted background + dark text — never saturated fills).
+     * Console styles, scoped under .swarmz-console. Flat: hairline lines,
+     * underline tabs, 6-8px corners, no pills or shadows. Text is 14px or
+     * larger in full-contrast colours; longer explanations sit in "?" tips.
+     * The font is WHMCS's own admin font (inherited). No external assets.
      */
     private function styles(): string
     {
         return '<style>
-/* Reseller Console — airy, flat, hairline; Swarmz orange accent. */
-.swarmz-console{--acc:#f97316;--ink:#16181d;--mut:#6b7280;--dim:#9aa1ab;--line:#ececf0;--line2:#e2e4e9;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--ink);}
+.swarmz-console{--ink:#1f2328;--text:#2f343b;--sec:#4f5661;--line:#e3e6ea;--line2:#cfd4da;--bg2:#f6f7f9;--acc:#c2410c;--acc-h:#a8380a;--ok:#1a7f37;--warn:#9a6700;--bad:#c62828;--info:#1f5fbf;color:var(--text);font-size:14px;line-height:1.55;max-width:1180px;}
+.swarmz-console *{box-sizing:border-box;}
 .swarmz-console a{color:var(--acc);text-decoration:none;}
-.swarmz-console a:hover{opacity:.8;text-decoration:none;}
-.swarmz-console .swz-head{margin:6px 0 0;}
-.swarmz-console .swz-title{display:none;}
-.swarmz-console .swz-sub{margin:0;color:var(--mut);font-size:13px;max-width:720px;line-height:1.5;}
-.swarmz-console .swz-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0 30px;}
-.swarmz-console .swz-tabs{display:inline-flex;gap:2px;background:#f2f3f5;border-radius:9px;padding:3px;}
-.swarmz-console .swz-tab{padding:6px 14px;font-size:12.5px;font-weight:500;color:var(--mut);text-decoration:none;border-radius:7px;}
-.swarmz-console .swz-tab:hover{color:var(--ink);text-decoration:none;}
-.swarmz-console .swz-tab-active,.swarmz-console .swz-tab-active:hover{background:#fff;color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.07);}
-.swarmz-console .swz-actions{display:inline-flex;gap:6px;flex-wrap:wrap;}
-.swarmz-console .swz-btn{display:inline-block;padding:6px 13px;border:1px solid var(--line2);border-radius:8px;background:#fff;color:#374151;text-decoration:none;font-size:12.5px;font-weight:500;}
-.swarmz-console .swz-btn:hover{border-color:#cfd3da;color:var(--ink);text-decoration:none;}
-.swarmz-console .swz-btn-sm{padding:3px 10px;font-size:12px;}
-.swarmz-console .swz-section{margin:0 0 36px;}
-.swarmz-console .swz-section-title{margin:0 0 2px;font-size:11.5px;font-weight:650;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;}
-.swarmz-console .swz-section-sub{margin:0 0 14px;color:var(--dim);font-size:12.5px;max-width:720px;line-height:1.5;}
-.swarmz-console .swz-lede{margin:0 0 16px;color:var(--mut);font-size:13px;line-height:1.6;max-width:760px;}
-.swarmz-console .swz-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:0 34px;margin:0 0 4px;}
-.swarmz-console .swz-card{background:transparent;border:0;border-top:2px solid var(--line2);border-radius:0;padding:12px 0 6px;}
-.swarmz-console .swz-card-l{color:var(--dim);font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.06em;}
-.swarmz-console .swz-card-v{margin-top:7px;font-size:24px;font-weight:650;line-height:1.15;color:var(--ink);font-variant-numeric:tabular-nums;letter-spacing:-.01em;}
-.swarmz-console .swz-card-c{margin-top:5px;color:var(--dim);font-size:12px;line-height:1.45;}
-.swarmz-console .swz-of{color:var(--dim);font-size:14px;font-weight:400;}
-.swarmz-console .swz-tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:#fff;}
-.swarmz-console .swz-table{width:100%;border-collapse:collapse;font-size:13px;}
-.swarmz-console .swz-table th,.swarmz-console .swz-table td{padding:10px 14px;border-bottom:1px solid #f4f5f7;text-align:left;vertical-align:top;}
-.swarmz-console .swz-table thead th{background:#fff;color:var(--dim);font-weight:600;font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--line);}
-.swarmz-console .swz-table tbody tr:last-child td{border-bottom:none;}
-.swarmz-console .swz-table tbody tr:hover td{background:#fafafb;}
-.swarmz-console .swz-num{text-align:right;font-variant-numeric:tabular-nums;}
+.swarmz-console a:hover,.swarmz-console a:focus{color:var(--acc-h);text-decoration:underline;}
+.swarmz-console code{font-size:13.5px;color:var(--ink);background:var(--bg2);border:1px solid var(--line);border-radius:4px;padding:0 5px;}
+.swarmz-console :focus-visible{outline:2px solid var(--acc);outline-offset:2px;}
+
+/* Page tabs */
+.swarmz-console .swz-nav{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:4px 0 26px;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;}
+.swarmz-console .swz-nav-tab{display:inline-block;padding:10px 14px 11px;margin-bottom:-1px;border-bottom:2px solid transparent;color:var(--sec);font-size:14.5px;font-weight:600;white-space:nowrap;}
+.swarmz-console .swz-nav-tab:hover,.swarmz-console .swz-nav-tab:focus{color:var(--ink);text-decoration:none;border-bottom-color:var(--line2);}
+.swarmz-console .swz-nav-tab.swz-on{color:var(--ink);border-bottom-color:var(--acc);}
+
+/* Headings */
+.swarmz-console .swz-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 18px;}
+.swarmz-console .swz-h1{margin:0;font-size:26px;line-height:1.25;font-weight:700;color:var(--ink);}
+.swarmz-console .swz-grow{flex:1 1 auto;}
+.swarmz-console .swz-head-actions{display:flex;gap:8px;flex-wrap:wrap;}
+.swarmz-console .swz-sec-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:34px 0 12px;}
+.swarmz-console .swz-sec-head:first-child{margin-top:0;}
+.swarmz-console .swz-h2{margin:0;font-size:18px;line-height:1.3;font-weight:700;color:var(--ink);}
+.swarmz-console .swz-p{margin:0 0 12px;color:var(--text);max-width:760px;}
+.swarmz-console .swz-foot{margin:10px 0 0;color:var(--sec);max-width:820px;}
 .swarmz-console .swz-strong{font-weight:600;color:var(--ink);}
-.swarmz-console .swz-muted{color:var(--dim);font-size:12px;}
-.swarmz-console .swz-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent;}
-.swarmz-console .swz-badge-ok{background:#f0fdf4;color:#15803d;border-color:#dcfce7;}
-.swarmz-console .swz-badge-warn{background:#fffbeb;color:#b45309;border-color:#fef3c7;}
-.swarmz-console .swz-badge-bad{background:#fef2f2;color:#b91c1c;border-color:#fee2e2;}
-.swarmz-console .swz-badge-info{background:#fff7ed;color:#c2410c;border-color:#ffedd5;}
-.swarmz-console .swz-badge-neutral{background:#f3f4f6;color:#4b5563;border-color:#e5e7eb;}
-.swarmz-console .swz-notice{padding:12px 14px;border-radius:10px;margin:12px 0;font-size:13px;line-height:1.5;}
-.swarmz-console .swz-note{margin:14px 0 0;padding:0 0 0 12px;border-left:2px solid var(--line2);color:var(--mut);font-size:12.5px;line-height:1.55;max-width:680px;}
-.swarmz-console code{background:#f3f4f6;color:#374151;padding:1px 5px;border-radius:4px;font-size:12px;}
-/* Appearance page */
-.swarmz-console .swz-themes{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;margin:0 0 8px;}
-.swarmz-console .swz-theme{position:relative;border:1px solid var(--line2);border-radius:12px;padding:12px;cursor:pointer;background:#fff;transition:border-color .12s ease, box-shadow .12s ease;}
-.swarmz-console .swz-theme:hover{border-color:#cfd3da;}
+.swarmz-console a.swz-strong{color:var(--ink);}
+.swarmz-console a.swz-strong:hover{color:var(--acc);}
+.swarmz-console .swz-sub2{color:var(--sec);font-size:14px;margin-top:2px;}
+.swarmz-console .swz-nowrap{white-space:nowrap;}
+.swarmz-console .swz-right{text-align:right;}
+
+/* Tips */
+.swarmz-console .swz-tip{position:relative;display:inline-flex;vertical-align:middle;cursor:help;}
+.swarmz-console .swz-tip-i{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border:1px solid var(--line2);border-radius:50%;font-size:12px;font-weight:700;color:var(--sec);background:#fff;line-height:1;}
+.swarmz-console .swz-tip:hover .swz-tip-i,.swarmz-console .swz-tip:focus .swz-tip-i{border-color:var(--sec);color:var(--ink);}
+.swarmz-console .swz-tip-t{display:none;position:absolute;z-index:50;top:calc(100% + 8px);left:50%;transform:translateX(-50%);width:max-content;max-width:min(320px,80vw);padding:10px 12px;border-radius:6px;background:var(--ink);color:#fff;font-size:14px;font-weight:400;line-height:1.5;text-align:left;white-space:normal;}
+.swarmz-console .swz-tip-t a{color:#ffd2b8;}
+.swarmz-console .swz-tip-t code{background:transparent;color:#fff;border-color:#59606a;}
+.swarmz-console .swz-tip:hover .swz-tip-t,.swarmz-console .swz-tip:focus .swz-tip-t,.swarmz-console .swz-tip:focus-within .swz-tip-t{display:block;}
+
+/* Buttons */
+.swarmz-console .swz-btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:7px 14px;border:1px solid var(--line2);border-radius:7px;background:#fff;color:var(--ink);font:inherit;font-size:14px;font-weight:600;line-height:1.3;cursor:pointer;white-space:nowrap;}
+.swarmz-console .swz-btn:hover,.swarmz-console .swz-btn:focus{border-color:var(--sec);color:var(--ink);text-decoration:none;background:#fff;}
+.swarmz-console .swz-btn-primary{background:var(--acc);border-color:var(--acc);color:#fff;}
+.swarmz-console .swz-btn-primary:hover,.swarmz-console .swz-btn-primary:focus{background:var(--acc-h);border-color:var(--acc-h);color:#fff;}
+.swarmz-console .swz-btn[disabled]{opacity:.5;cursor:not-allowed;}
+.swarmz-console .swz-btn-sm{min-height:32px;padding:5px 11px;border-radius:6px;}
+.swarmz-console .swz-actions-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:18px;}
+.swarmz-console .swz-inline{display:inline-flex;align-items:center;gap:6px;margin:0;}
+
+/* Cards and tables */
+.swarmz-console .swz-card{background:#fff;border:1px solid var(--line);border-radius:8px;}
+.swarmz-console .swz-tablewrap{overflow-x:auto;}
+.swarmz-console .swz-table{width:100%;border-collapse:collapse;font-size:14.5px;}
+.swarmz-console .swz-table th{padding:11px 16px;text-align:left;font-size:13.5px;font-weight:600;color:var(--sec);background:var(--bg2);border-bottom:1px solid var(--line);white-space:nowrap;}
+.swarmz-console .swz-table td{padding:14px 16px;border-top:1px solid var(--line);vertical-align:middle;color:var(--text);}
+.swarmz-console .swz-table tbody tr:first-child td{border-top:0;}
+.swarmz-console .swz-table .swz-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.swarmz-console .swz-of{color:var(--sec);font-weight:400;}
+.swarmz-console .swz-notes{padding:16px 20px;max-height:360px;overflow:auto;}
+
+/* Status labels */
+.swarmz-console .swz-badge{display:inline-block;padding:2px 8px;border-radius:4px;border:1px solid transparent;font-size:13px;font-weight:600;line-height:1.5;white-space:nowrap;vertical-align:middle;}
+.swarmz-console .swz-badge-ok{background:#eaf6ec;border-color:#bfe3c6;color:#135c27;}
+.swarmz-console .swz-badge-warn{background:#fff6e0;border-color:#f0d58c;color:#7a5200;}
+.swarmz-console .swz-badge-bad{background:#fdecec;border-color:#f3c1c1;color:#9b1c1c;}
+.swarmz-console .swz-badge-info{background:#eaf1fd;border-color:#bcd2f5;color:#17468f;}
+.swarmz-console .swz-badge-neutral{background:var(--bg2);border-color:var(--line);color:var(--text);}
+
+/* Notices */
+.swarmz-console .swz-notice{margin:0 0 16px;padding:12px 16px;border:1px solid var(--line);border-left:4px solid var(--info);border-radius:6px;background:#fff;color:var(--text);max-width:980px;}
+.swarmz-console .swz-notice-success{border-left-color:var(--ok);}
+.swarmz-console .swz-notice-warning{border-left-color:#d4a017;background:#fffdf5;}
+.swarmz-console .swz-notice-danger{border-left-color:var(--bad);background:#fffafa;}
+
+/* Set-up checklist */
+.swarmz-console .swz-progress{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:0 0 8px;}
+.swarmz-console .swz-progress-text{font-size:15px;color:var(--ink);}
+.swarmz-console .swz-bar{flex:0 1 240px;height:8px;border-radius:4px;background:var(--line);overflow:hidden;}
+.swarmz-console .swz-bar span{display:block;height:100%;background:var(--ok);}
+.swarmz-console .swz-step{display:flex;align-items:flex-start;gap:16px;padding:18px 20px;border-top:1px solid var(--line);}
+.swarmz-console .swz-step:first-child{border-top:0;}
+.swarmz-console .swz-step-mark{flex:0 0 22px;padding-top:1px;color:var(--ok);}
+.swarmz-console .swz-step-num{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:1.5px solid var(--line2);border-radius:50%;font-size:13px;font-weight:700;color:var(--sec);}
+.swarmz-console .swz-step-todo .swz-step-num{border-color:var(--acc);color:var(--acc);}
+.swarmz-console .swz-step-body{flex:1 1 auto;min-width:0;}
+.swarmz-console .swz-step-title{font-size:16px;font-weight:700;color:var(--ink);}
+.swarmz-console .swz-step-help{margin:4px 0 0;color:var(--text);max-width:720px;}
+.swarmz-console .swz-step-status{margin:6px 0 0;font-weight:600;color:var(--ink);}
+.swarmz-console .swz-step-todo .swz-step-status{color:#8a3a0b;}
+.swarmz-console .swz-step-act{flex:0 0 auto;padding-top:2px;}
+.swarmz-console .swz-state{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:4px;font-size:13px;font-weight:600;vertical-align:2px;border:1px solid transparent;}
+.swarmz-console .swz-state-done{background:#eaf6ec;border-color:#bfe3c6;color:#135c27;}
+.swarmz-console .swz-state-todo{background:#fff1e8;border-color:#f6c9ab;color:#8a3a0b;}
+.swarmz-console .swz-state-optional,.swarmz-console .swz-state-na{background:var(--bg2);border-color:var(--line);color:var(--text);}
+.swarmz-console .swz-setup-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:-6px 0 22px;color:var(--text);}
+.swarmz-console .swz-dot{display:inline-block;width:9px;height:9px;border-radius:50%;}
+.swarmz-console .swz-dot-ok{background:var(--ok);}
+.swarmz-console .swz-dot-warn{background:#d4a017;}
+
+/* KPI strip */
+.swarmz-console .swz-kpis{display:flex;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;background:#fff;overflow:hidden;}
+.swarmz-console .swz-kpi{flex:1 1 112px;min-width:0;padding:16px 18px;border-left:1px solid var(--line);border-top:1px solid var(--line);margin:-1px 0 0 -1px;}
+.swarmz-console .swz-kpi-l{font-size:14px;font-weight:600;color:var(--sec);}
+.swarmz-console .swz-kpi-v{margin-top:4px;font-size:24px;font-weight:700;color:var(--ink);font-variant-numeric:tabular-nums;line-height:1.25;}
+.swarmz-console .swz-kpi-v .swz-of{font-size:15px;}
+.swarmz-console .swz-kpi-c{margin-top:4px;font-size:14px;color:var(--sec);}
+
+/* Period switch: a separate, bordered control */
+.swarmz-console .swz-seg{display:inline-flex;border:1px solid var(--line2);border-radius:7px;overflow:hidden;background:#fff;}
+.swarmz-console .swz-seg-i{padding:6px 13px;font-size:14px;font-weight:600;color:var(--sec);border-left:1px solid var(--line2);}
+.swarmz-console .swz-seg-i:first-child{border-left:0;}
+.swarmz-console .swz-seg-i:hover,.swarmz-console .swz-seg-i:focus{color:var(--ink);text-decoration:none;background:var(--bg2);}
+.swarmz-console .swz-seg-i.swz-on{background:var(--ink);color:#fff;}
+
+/* Forms */
+.swarmz-console .swz-form{padding:20px;}
+.swarmz-console .swz-form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px 32px;}
+.swarmz-console .swz-field{min-width:0;}
+.swarmz-console .swz-field-l{display:block;margin:0;font-weight:400;}
+.swarmz-console .swz-label{display:block;margin:0 0 6px;font-size:14px;font-weight:600;color:var(--ink);}
+.swarmz-console .swz-input{display:block;width:100%;max-width:440px;height:38px;padding:7px 10px;border:1px solid var(--line2);border-radius:6px;background:#fff;color:var(--ink);font:inherit;font-size:14px;}
+.swarmz-console select.swz-input{padding-right:28px;}
+.swarmz-console .swz-input:focus{border-color:var(--acc);outline:2px solid rgba(194,65,12,.18);outline-offset:0;}
+.swarmz-console .swz-input-sm{display:inline-block;width:auto;height:34px;padding:5px 9px;}
+.swarmz-console .swz-input-num{max-width:130px;text-align:right;}
+.swarmz-console .swz-color{padding:3px;max-width:120px;}
+.swarmz-console .swz-hint{margin:6px 0 0;font-size:14px;color:var(--sec);max-width:520px;}
+.swarmz-console .swz-fnote{margin:8px 0 0;padding:8px 12px;border-left:3px solid #d4a017;border-radius:4px;background:#fffbea;color:#5c4100;font-size:14px;max-width:520px;}
+.swarmz-console .swz-fieldset{margin:0 0 18px;padding:0;border:0;min-width:0;}
+.swarmz-console .swz-fieldset legend{border:0;width:auto;}
+.swarmz-console .swz-check{display:flex;align-items:flex-start;gap:9px;margin:0 0 10px;font-weight:400;color:var(--text);cursor:pointer;}
+.swarmz-console .swz-check input{margin:3px 0 0;flex:0 0 auto;}
+.swarmz-console .swz-check-off{cursor:default;color:var(--sec);}
+.swarmz-console .swz-check-lead{padding:0 0 16px;margin:0 0 16px;border-bottom:1px solid var(--line);font-size:15px;}
+.swarmz-console .swz-details{margin:18px 0 0;border-top:1px solid var(--line);padding-top:14px;}
+.swarmz-console .swz-details summary{cursor:pointer;font-weight:600;color:var(--ink);}
+.swarmz-console .swz-details ul{margin:10px 0 0;padding-left:20px;max-width:760px;}
+.swarmz-console .swz-details li{margin:4px 0;}
+.swarmz-console .swz-savebar{margin:22px 0 0;padding:16px 0 0;border-top:1px solid var(--line);}
+.swarmz-console .swz-check+.swz-check{margin-top:0;}
+.swarmz-console .swz-field .swz-check{margin-top:10px;}
+.swarmz-console .swz-mapcell{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;}
+.swarmz-console .swz-form-end{margin-top:8px;}
+
+/* Read-only list (connection) */
+.swarmz-console .swz-dl-row{display:flex;gap:16px;padding:12px 20px;border-top:1px solid var(--line);}
+.swarmz-console .swz-dl-row:first-child{border-top:0;}
+.swarmz-console .swz-dl-k{flex:0 0 140px;font-weight:600;color:var(--sec);}
+.swarmz-console .swz-dl-v{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;color:var(--ink);}
+
+/* Prompt Box builder */
+.swarmz-console .swz-builder{display:grid;grid-template-columns:minmax(240px,320px) 1fr;}
+.swarmz-console .swz-builder-form{padding:20px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:16px;}
+.swarmz-console .swz-builder-out{padding:20px;min-width:0;}
+.swarmz-console .swz-code{margin:0;padding:14px 16px;border-radius:6px;background:#1f2328;color:#f0f2f4;font-size:13.5px;line-height:1.6;white-space:pre-wrap;word-break:break-all;}
+.swarmz-console .swz-ok-text{color:var(--ok);font-weight:600;}
+.swarmz-console .swz-preview{min-height:80px;}
+
+/* Service panel look */
+.swarmz-console .swz-themes{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;}
+.swarmz-console .swz-theme{position:relative;display:block;margin:0;padding:10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-weight:400;background:#fff;}
+.swarmz-console .swz-theme:hover{border-color:var(--line2);}
+.swarmz-console .swz-theme.swz-on{border-color:var(--acc);box-shadow:inset 0 0 0 1px var(--acc);}
 .swarmz-console .swz-theme input{position:absolute;opacity:0;pointer-events:none;}
-.swarmz-console .swz-theme.swz-on{border-color:var(--acc);box-shadow:0 0 0 3px rgba(249,115,22,.14);}
-.swarmz-console .swz-theme-name{margin:10px 0 1px;font-size:13px;font-weight:650;color:var(--ink);}
-.swarmz-console .swz-theme-desc{margin:0;font-size:11.5px;color:var(--dim);line-height:1.45;}
-.swarmz-console .swz-prev{height:96px;border-radius:8px;overflow:hidden;position:relative;background:#fafafb;border:1px solid #f0f1f4;}
-.swarmz-console .swz-swatches{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:6px 0 4px;}
-.swarmz-console .swz-swatch{position:relative;width:30px;height:30px;border-radius:50%;cursor:pointer;border:2px solid #fff;box-shadow:0 0 0 1px var(--line2);}
-.swarmz-console .swz-swatch input{position:absolute;opacity:0;pointer-events:none;}
-.swarmz-console .swz-swatch.swz-on{box-shadow:0 0 0 2px var(--acc);}
-.swarmz-console .swz-hex{width:120px;padding:6px 10px;border:1px solid var(--line2);border-radius:8px;font-size:13px;font-family:ui-monospace,Menlo,monospace;}
-.swarmz-console .swz-save{display:inline-block;padding:9px 20px;border:0;border-radius:9px;background:var(--acc);color:#fff;font-size:13px;font-weight:650;cursor:pointer;}
-.swarmz-console .swz-save:hover{opacity:.9;}
+.swarmz-console .swz-theme:focus-within{outline:2px solid var(--acc);outline-offset:2px;}
+.swarmz-console .swz-prev{height:86px;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:#fafafb;}
+.swarmz-console .swz-theme-name{margin:10px 0 2px;font-size:15px;font-weight:700;color:var(--ink);}
+.swarmz-console .swz-theme-flat .swz-theme-name{margin-top:0;}
+.swarmz-console .swz-theme-desc{margin:0;font-size:14px;color:var(--text);line-height:1.5;}
+.swarmz-console .swz-themes-3{grid-template-columns:repeat(auto-fill,minmax(240px,1fr));}
+.swarmz-console .swz-swatches{display:flex;align-items:center;gap:12px;flex-wrap:wrap;}
+.swarmz-console .swz-swatch{position:relative;width:32px;height:32px;margin:0;border-radius:50%;cursor:pointer;box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);}
+.swarmz-console .swz-swatch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer;}
+.swarmz-console .swz-swatch.swz-on{box-shadow:0 0 0 2px #fff,0 0 0 4px var(--ink);}
+.swarmz-console .swz-swatch:focus-within{outline:2px solid var(--acc);outline-offset:4px;}
+.swarmz-console .swz-hexwrap{display:inline-flex;align-items:center;gap:8px;margin:0 0 0 6px;font-weight:600;color:var(--ink);}
+.swarmz-console .swz-hex{width:120px;font-family:ui-monospace,Menlo,Consolas,monospace;}
+
+@media (max-width:760px){
+.swarmz-console .swz-step{flex-wrap:wrap;padding:16px;gap:12px;}
+.swarmz-console .swz-step-body{flex:1 1 0;}
+.swarmz-console .swz-step-act{flex-basis:100%;padding-left:38px;}
+.swarmz-console .swz-builder{grid-template-columns:1fr;}
+.swarmz-console .swz-builder-form{border-right:0;border-bottom:1px solid var(--line);}
+.swarmz-console .swz-kpi{flex-basis:140px;padding:14px 16px;}
+.swarmz-console .swz-dl-row{flex-direction:column;gap:2px;}
+.swarmz-console .swz-dl-k{flex:none;}
+.swarmz-console .swz-h1{font-size:22px;}
+.swarmz-console .swz-form{padding:16px;}
+}
 </style>';
     }
 }

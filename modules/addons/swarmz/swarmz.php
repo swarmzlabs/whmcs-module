@@ -3,14 +3,13 @@
  * Swarmz Reseller Console — WHMCS Addon Module
  *
  * The activatable companion to the Swarmz *provisioning* (server) module.
- * Swarmz exposes reselling over its platform API; this console is where the
- * host fine-tunes and translates that for their brand — the host-side knobs we
- * deliberately keep OFF the Swarmz dashboard to keep it tidy — and where the
- * host sees, in one place, which customer is on which plan and the live
- * credit + cloud usage (their wholesale cost) per customer.
+ * Swarmz exposes reselling over its platform API; this console walks the host
+ * through set-up, holds the settings that shape what their customers see, and
+ * shows in one place which customer is on which plan and the live credit +
+ * cloud usage (their wholesale cost) per customer.
  *
  * Lives under modules/addons/swarmz/ and is activated via
- * Setup → Addon Modules. It reuses the provisioning module's tested API client
+ * System Settings → Addon Modules. It reuses the provisioning module's tested API client
  * (modules/servers/swarmz/lib) so there is a single source of truth for the
  * HTTP contract.
  *
@@ -38,13 +37,26 @@ require_once __DIR__ . '/lib/CreditPacks.php';
 require_once __DIR__ . '/lib/PromptBox.php';
 require_once __DIR__ . '/lib/ExistingCustomer.php';
 require_once __DIR__ . '/lib/Updater.php';
+require_once __DIR__ . '/lib/Settings.php';
+require_once __DIR__ . '/lib/Setup.php';
 
 /**
- * Addon configuration + the host-side settings page.
+ * Addon configuration: WHMCS's own Configure screen (System Settings > Addon
+ * Modules) asks only for what is needed to connect. Everything else is set
+ * in the console's Settings and Prompt Box pages, which read and write the
+ * same tbladdonmodules rows under the same keys.
+ *
+ * Setting keys are never renamed or removed: "Editor Button Label",
+ * "Credit Term", "Support URL" and "Meter Cron Secret" were fields on this
+ * screen up to 1.28.0 and are now changed on the console's Settings page,
+ * only by admins with WHMCS's "Configure Addon Modules" permission. On
+ * WHMCS 9.1.2, saving this screen leaves those rows as they are, and a
+ * field for one of them added to the screen's save request is not written
+ * either: the screen saves only the fields declared here. A value saved
+ * here by an earlier version therefore still applies.
  *
  * Field array keys double as the storage key (tbladdonmodules.setting) and the
- * key under which the saved value is exposed in $vars — so they are kept equal
- * to their FriendlyName, matching the WHMCS sample convention.
+ * key under which the saved value is exposed in $vars.
  *
  * @return array
  */
@@ -52,49 +64,26 @@ function swarmz_config()
 {
     return [
         'name'        => 'Swarmz Reseller Console',
-        'description' => 'Resell Swarmz AI workspaces from WHMCS: see which customer is on which plan and their live credit + cloud usage (your wholesale cost), and configure the host-side presentation that is kept off the Swarmz dashboard. Pairs with the Swarmz provisioning (server) module.',
+        'description' => 'Sell AI website builder workspaces from WHMCS. Enter your API key here, then open '
+            . 'Addons &gt; Swarmz Reseller Console: a set-up checklist takes you through the rest. '
+            . 'Works together with the Swarmz provisioning module.',
         'author'      => 'Swarmz Labs',
         'language'    => 'english',
-        'version'     => '1.28.0',
+        'version'     => '1.29.0',
         'fields'      => [
+            'API Key' => [
+                'FriendlyName' => 'API Key',
+                'Type'         => 'password',
+                'Size'         => '50',
+                'Description'  => 'The key from your Swarmz partner dashboard (it starts with <code>sk_live_</code>). '
+                    . 'Every Swarmz product uses it unless its server has its own key.',
+            ],
             'API Base URL' => [
                 'FriendlyName' => 'API Base URL',
                 'Type'         => 'text',
                 'Size'         => '40',
                 'Default'      => 'https://api.swarmz.net',
-                'Description'  => 'Swarmz platform API base. Leave as default unless Swarmz gave you a private endpoint.',
-            ],
-            'API Key' => [
-                'FriendlyName' => 'API Key',
-                'Type'         => 'password',
-                'Size'         => '50',
-                'Description'  => 'Your <code>sk_live_…</code> platform key. Set it here once — the provisioning (server) module automatically reuses it whenever its own Password field is left blank.',
-            ],
-            'Editor Button Label' => [
-                'FriendlyName' => 'Editor Button Label',
-                'Type'         => 'text',
-                'Size'         => '30',
-                'Default'      => 'Open AI Editor',
-                'Description'  => 'Label on the SSO button shown to your customers (e.g. "Open Studio", "Launch Builder").',
-            ],
-            'Credit Term' => [
-                'FriendlyName' => 'Credit Term',
-                'Type'         => 'text',
-                'Size'         => '20',
-                'Default'      => 'credits',
-                'Description'  => 'What to call credits in the client area (e.g. "AI actions", "tokens"). Purely cosmetic.',
-            ],
-            'Support URL' => [
-                'FriendlyName' => 'Support URL',
-                'Type'         => 'text',
-                'Size'         => '40',
-                'Description'  => 'Optional. A support/help link shown to customers in the client-area panel.',
-            ],
-            'Meter Cron Secret' => [
-                'FriendlyName' => 'Meter Cron Secret',
-                'Type'         => 'password',
-                'Size'         => '50',
-                'Description'  => 'Optional &amp; advanced. If Swarmz gave you a meter-cron secret, the daily WHMCS cron will also nudge Swarmz\'s usage-metering job with it. Leave blank unless instructed — Swarmz normally runs this job itself, and it is NOT authenticated by your API key.',
+                'Description'  => 'Leave as https://api.swarmz.net unless Swarmz gave you another address.',
             ],
         ],
     ];
@@ -117,7 +106,8 @@ function swarmz_activate()
     _swarmz_addon_registerBillingPortal();
     return [
         'status'      => 'success',
-        'description' => 'Swarmz Reseller Console activated. Set your API Key in this module\'s settings (if not already), then open it from the sidebar to view customer plans and live usage — and grab your embeddable Prompt Box from the toolbar.',
+        'description' => 'Swarmz Reseller Console activated. Enter your API key under Configure, then open the console '
+            . '(Addons > Swarmz Reseller Console): its set-up checklist shows what is left to do.',
     ];
 }
 

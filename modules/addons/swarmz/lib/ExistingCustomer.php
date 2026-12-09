@@ -439,7 +439,7 @@ class ExistingCustomer
         if (!$confirmed) {
             // No platform calls on arrival: the chooser page does its own listing.
             $candidates = self::orderByPolicy($candidates, $policy);
-            self::recordLogin($clientId, null, 'chooser', count($candidates) . ' workspace(s) offered');
+            self::recordLogin($clientId, null, 'chooser', count($candidates) === 1 ? '1 workspace listed' : count($candidates) . ' workspaces listed');
             return [
                 'action'      => 'choose',
                 'url'         => self::chooserUrl(),
@@ -485,7 +485,7 @@ class ExistingCustomer
         }
 
         if ($policy === 'ask' && $serviceId <= 0) {
-            self::recordLogin($clientId, null, 'chooser', count($candidates) . ' workspace(s) offered');
+            self::recordLogin($clientId, null, 'chooser', count($candidates) === 1 ? '1 workspace listed' : count($candidates) . ' workspaces listed');
             return [
                 'action'      => 'choose',
                 'url'         => self::chooserUrl(),
@@ -576,7 +576,7 @@ class ExistingCustomer
         // Placing the order is the customer's own decision: without their
         // click on the chooser page ($confirmed), show that page instead.
         if (!$confirmed) {
-            self::recordLogin($clientId, null, 'chooser', 'no workspace yet — starter offered');
+            self::recordLogin($clientId, null, 'chooser', 'no workspace yet, a new one offered');
             return [
                 'action'      => 'choose',
                 'url'         => self::chooserUrl(),
