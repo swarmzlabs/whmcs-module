@@ -99,18 +99,37 @@ free instance spins up building it" flow end-to-end — and with **Open the
 editor after checkout** (on by default) the customer skips the order-complete
 page entirely and lands in the editor with the prompt already building.
 
+**Frictionless onboarding — skip the cart and checkout on the free plans you
+choose.** Off by default. Switched on in the Reseller Console's **Prompt Box**
+view, the widget asks a new visitor for just an email and a password after the
+prompt, creates the WHMCS client account, orders and activates the plan, and
+opens the editor with the prompt building — no cart, no checkout. It applies
+to the plans ticked under *Plans that skip the cart and checkout*, and a plan
+can be ticked only when its whole order comes to nothing (price 0.00, no setup
+fee, no configurable option with a price). Every other plan goes through the
+cart and checkout as usual. The form follows WHMCS's own *Allow Client
+Registration* setting.
+
 **Existing customers keep their prompt (1.26.0).** A visitor who already has
 an account is sent to log in *with* the prompt (the widget's "Already have an
-account? Log in" link and its "Log in" step), and after login the module
-routes it into a workspace they own and opens the editor. Three settings on
-the Reseller Console's **Prompt Box** page (card *Existing customers*) decide
-how:
+account? Log in" link and its "Log in" step), and after login they see the
+prompt on a small page listing the workspaces they own — one click on "Build
+it here" opens the editor with it building. Three settings on the Reseller
+Console's **Prompt Box** page (card *Existing customers*) decide how:
 
 | Setting | What it does |
 |---------|--------------|
-| **Existing Customer Workspace** | Which workspace builds the prompt: *Most recently opened* (default), *Newest*, *Oldest*, or *Ask the customer* (a small unbranded client-area page: one "Build it here" button per workspace plus "Start a new workspace"). Workspaces with no credits left are skipped when the customer has two to five. |
-| **Starter Product** | For customers with no active workspace. A *free* Swarmz product here is ordered and activated on the spot with the prompt attached, then the editor opens. A paid product — or "Send to cart" — lands them in the cart with the product preselected and the prompt riding along (the plan they picked in the widget when no starter is set). |
+| **Existing Customer Workspace** | Which workspace is offered first: *Most recently opened* (default), *Newest*, *Oldest*, or *No preference*. The customer confirms on a small unbranded client-area page that shows the prompt in full, one "Build it here" button per workspace and "Start a new workspace". Each button opens the workspace it is on. Workspaces with no credits left are left off when the customer has two to five. |
+| **Starter Product** | For customers with no active workspace. A *free* Swarmz product here is offered as "Start a new workspace": one click orders and activates it with the prompt attached, then the editor opens — up to three per account per day; beyond that, or when the product is sold out or its order comes to more than zero, the customer finishes in the cart. A paid product — or "Send to cart" — lands them in the cart with the product preselected and the prompt riding along (the plan they picked in the widget when no starter is set). |
 | **Open Editor After Checkout** | When a classic-cart order activates instantly, open the editor from the order-complete page instead of waiting for a click. Default on. |
+
+**The cart shows the prompt.** Whenever the cart holds a Swarmz product and
+carries a prompt, the view-cart and checkout pages show it in full ("Your new
+workspace will start by building this:") with a *Remove this prompt* link. The
+block comes from WHMCS's cart output hooks, which the stock order forms run
+and print; an order form that does not run them places the order without
+the prompt, and the customer is asked where to build it on their next
+client-area page.
 
 Headless integrations call `SwarmzPromptBox.login({prompt, pid})` and send the
 browser to the URL it resolves with. The embedded snippet itself needs no
@@ -172,6 +191,30 @@ stored in the WHMCS server **Password** field (encrypted at rest by WHMCS). The
 key is redacted from every `logModuleCall` entry and never appears in an error
 string shown to a client or admin.
 
+## Sign-in and permissions
+
+- **Customers open the editor from their WHMCS session.** The editor button
+  asks the platform for a one-time sign-in link for that service. A user of a
+  client account who is not its owner needs WHMCS's *Perform Single Sign-On*
+  permission for it, and *Place New Orders/Upgrades/Cancellations* to order a
+  credit pack or a starter workspace.
+- **Everything that orders, builds or changes a setting is a form post with
+  WHMCS's form token** — ordering a pack, "Build it here", "Start a new
+  workspace", and every Reseller Console action. (Opening the editor from
+  the service page is a plain link: it only signs the customer in to their
+  own workspace.)
+- **A prompt is always shown before it is built.** A prompt that arrives in a
+  link is shown in full on the confirmation page or in the cart; nothing is
+  built or ordered until the customer clicks, and an order carries a prompt
+  only once the cart or checkout page has shown it.
+- **The upgrade link keeps the browser's WHMCS login.** A customer who picks
+  a plan inside the editor lands on WHMCS's upgrade page as whoever they are
+  signed in as. A browser with no WHMCS login of any kind is signed in from
+  the link only when the account has a single login; otherwise WHMCS asks
+  for the login first.
+- **Admins open a customer's workspace from the service's admin tab**, with
+  the admin form token; the Module Log records which admin did.
+
 ---
 
 ## Requirements
@@ -221,6 +264,13 @@ hand-edited, and installs on an explicit click. Settings, mappings, and
 customer data are never touched. It needs the `zip` extension and the module
 folders owned by the PHP user (dirs `755`, files `644`, never `777`) — the
 page's preflight tells you exactly what to fix if anything is off.
+
+The backup of the previous version is kept at
+`modules/.swarmz-backup-<version>-<date>/` (with web-server deny files inside);
+delete old ones whenever you like. The copy the updater moves aside during the
+swap is removed again automatically. If your web server does not read
+`.htaccess` files (nginx), block dot-folders under `/modules/` — most stock
+configurations already deny every path that starts with a dot.
 
 **Manual route** (works always, needs no special permissions): overwrite the
 two module folders with the new release's — the module keeps no state in its

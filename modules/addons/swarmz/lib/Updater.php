@@ -21,9 +21,15 @@
  *      is touched.
  *   4. BACKUP FIRST. Both live module directories are copied to a
  *      dot-prefixed backup folder before anything is overwritten, and the
- *      result screen names it — rollback is "copy the backup back".
+ *      result screen names it — rollback is "copy the backup back". The
+ *      backup folder carries web-server deny files, and the module's public
+ *      scripts answer only from their installed location, so a backup copy
+ *      is never a second entry point.
  *   5. ADDITIVE OVERLAY. Files are added or overwritten, never deleted —
- *      the same contract as a manual ZIP upload (see AGENTS.md).
+ *      the same contract as a manual ZIP upload (see AGENTS.md). The one
+ *      exception is the updater's own working folders (the previous module
+ *      copy it moves aside, and an unfinished incoming copy): those are
+ *      removed once the swap is done (sweepWorkingDirs()).
  *   6. EXPLICIT + CSRF'd. Nothing updates automatically: the admin clicks
  *      the button, the POST carries the WHMCS admin token. There is no
  *      background/cron auto-update by design.
@@ -244,10 +250,13 @@ class Updater
             return ['ok' => false, 'error' => $what . '. Tick the confirmation box on the update page to proceed (a full backup is made either way).'];
         }
 
-        $info = self::check(true);
+        // What gets installed is what GitHub lists right now, never a
+        // remembered answer.
+        $info = self::fetchLatestRelease();
         if (empty($info['ok'])) {
             return ['ok' => false, 'error' => 'Could not reach the release feed: ' . ($info['error'] ?? 'unknown')];
         }
+        self::writeCache($info);
         if (!self::updateAvailable($info)) {
             return ['ok' => false, 'error' => 'Already up to date (v' . $from . ').'];
         }
@@ -308,6 +317,8 @@ class Updater
             }
         }
 
+        self::protectDir($backupDir);
+
         // 5. Extract to temp, then overlay (add/overwrite only, never delete).
         $stage = sys_get_temp_dir() . '/swz-upd-stage-' . bin2hex(random_bytes(6));
         if (!mkdir($stage, 0755, true) || !$zip->extractTo($stage)) {
@@ -332,6 +343,13 @@ class Updater
         $failed = [];
         $parked = [];
         $swapped = [];
+        // One swap at a time: a second update, or a clean-up from another
+        // page load, waits its turn.
+        $lock = self::acquireLock();
+        if ($lock === false) {
+            self::removeTree($stage);
+            return ['ok' => false, 'error' => 'Another update is running. Nothing was changed; try again in a minute.'];
+        }
         foreach (self::ALLOWED_PREFIXES as $prefix) {
             $src = $stage . '/' . rtrim($prefix, '/');
             if (!is_dir($src)) {
@@ -343,7 +361,7 @@ class Updater
 
             // 5a. Release tree first — must be complete.
             if (!self::copyTree($src, $incoming)) {
-                self::removeTree($incoming);
+                self::removeWorkingDir($incoming);
                 $failed[] = $prefix . ' (could not assemble the new tree in ' . $parent . ')';
                 continue;
             }
@@ -351,17 +369,32 @@ class Updater
             //     an unreadable extra is skipped and reported, never fatal).
             self::carryExtras($live, $incoming, $parked);
 
-            // 5c. Swap. Park the old tree beside the backup; roll back the
-            //     park if the second rename fails so the module never vanishes.
-            $old = $parent . '/.swz-old-' . preg_replace('/[^0-9a-zA-Z.]/', '', $from) . '-' . date('His');
+            // 5c. Swap. Move the old tree aside (it is removed right after
+            //     the swap — the backup above is the copy that is kept); roll
+            //     back if the second rename fails so the module never vanishes.
+            $old = $parent . '/.swz-old-' . bin2hex(random_bytes(12));
             if (!@rename($live, $old)) {
-                self::removeTree($incoming);
+                self::removeWorkingDir($incoming);
                 $failed[] = $prefix . ' (could not move the current module aside — is ' . $parent . ' writable?)';
                 continue;
             }
             if (!@rename($incoming, $live)) {
-                @rename($old, $live); // restore; nothing changed
-                self::removeTree($incoming);
+                // Put the current module back: nothing changed.
+                $restored = @rename($old, $live);
+                if (!$restored) {
+                    usleep(250000);
+                    clearstatcache();
+                    $restored = @rename($old, $live) || is_dir($live);
+                }
+                self::removeWorkingDir($incoming);
+                if (!$restored) {
+                    // The module now sits in $old. It stays exactly there:
+                    // the clean-up below never removes a set-aside copy
+                    // while the module folder beside it is missing.
+                    $failed[] = $prefix . ' (could not move the new module into place, and the current one could not be moved back. It is in '
+                        . $old . ' — rename that folder to ' . $live . ')';
+                    continue;
+                }
                 $failed[] = $prefix . ' (could not move the new module into place)';
                 continue;
             }
@@ -370,15 +403,12 @@ class Updater
         }
         self::removeTree($stage);
 
-        // Old trees: try to remove; if the old files aren't deletable by PHP
-        // (the very ownership mess the swap works around), say where they are.
-        $leftovers = [];
-        foreach ($swapped as $old) {
-            self::removeTree($old);
-            if (is_dir($old)) {
-                $leftovers[] = $old;
-            }
-        }
+        // The previous module copies have done their job: remove them, along
+        // with anything an earlier update left behind. A tree PHP cannot
+        // delete (the very ownership mess the swap works around) is closed
+        // off and named on the result screen.
+        $leftovers = self::doSweep(0);
+        self::releaseLock($lock);
 
         if (!empty($failed)) {
             self::log('Updater.PartialFailure', [], ['failed' => $failed, 'backup' => $backupDir]);
@@ -390,8 +420,8 @@ class Updater
         }
         $note = '';
         if (!empty($leftovers)) {
-            $note = ' The previous version is parked at ' . implode(' and ', $leftovers)
-                . ' (PHP may not own those old files) — delete it whenever you like.';
+            $note = ' The previous version could not be removed from ' . implode(' and ', $leftovers)
+                . ' (PHP does not own those old files) — please delete that folder on the server.';
         }
         if (!empty($parked)) {
             $note .= ' Skipped carrying ' . count($parked) . ' unreadable extra file(s): ' . implode(', ', array_slice($parked, 0, 5)) . '.';
@@ -478,12 +508,14 @@ class Updater
     /** Download $url to $destPath. true on success, else an error string. */
     private static function download(string $url, string $destPath)
     {
-        // Belt and braces: the URL came from the pinned repo's API response,
-        // but insist on HTTPS + a GitHub host anyway.
-        $host = (string) parse_url($url, PHP_URL_HOST);
-        $scheme = (string) parse_url($url, PHP_URL_SCHEME);
-        if ($scheme !== 'https' || ($host !== 'github.com' && substr($host, -15) !== '.githubusercontent.com')) {
-            return 'unexpected download host';
+        // The URL came from the pinned repo's API response; it must be an
+        // https release asset of that same repo on github.com.
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $path = (string) parse_url($url, PHP_URL_PATH);
+        if ($scheme !== 'https' || $host !== 'github.com'
+            || stripos($path, '/' . self::REPO . '/releases/download/') !== 0 || strpos($path, '..') !== false) {
+            return 'unexpected download address';
         }
         $fh = fopen($destPath, 'wb');
         if ($fh === false) {
@@ -495,6 +527,8 @@ class Updater
             CURLOPT_FILE           => $fh,
             CURLOPT_FOLLOWLOCATION => true,   // github.com 302s to *.githubusercontent.com
             CURLOPT_MAXREDIRS      => 5,
+            CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
             CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT,
             CURLOPT_TIMEOUT        => self::TIMEOUT,
             CURLOPT_SSL_VERIFYPEER => true,
@@ -687,6 +721,234 @@ class Updater
         @rmdir($dir);
     }
 
+    /** Names of the updater's own working folders, beside the live module. */
+    const WORKING_DIR_PATTERN = '/^\.swz-(old|incoming)-[0-9A-Za-z.\-]{1,64}$/';
+
+    /** Name prefix of a working folder that could not be deleted and was closed off. */
+    const CLOSED_DIR_PREFIX = '.swz-old-closed-';
+
+    /** Name of a backup folder, directly under modules/. */
+    const BACKUP_DIR_PATTERN = '/^\.swarmz-backup-[0-9A-Za-z.\-]{1,64}$/';
+
+    /**
+     * Remove every working folder the updater ever left beside the live
+     * module — the previous copy moved aside during a swap and any
+     * unfinished incoming copy — and make sure every backup folder carries
+     * its deny files. Safe to call on any page load: two directory listings
+     * when there is nothing to do. Never throws.
+     *
+     * @return string[] Working folders that are still there (not deletable
+     *                  by PHP). Each has been closed off as far as possible.
+     */
+    public static function sweepWorkingDirs(): array
+    {
+        $lock = self::acquireLock();
+        if ($lock === false) {
+            return []; // an update is running right now — it cleans up itself
+        }
+        try {
+            return self::doSweep(self::SWEEP_MIN_AGE_SECONDS);
+        } finally {
+            self::releaseLock($lock);
+        }
+    }
+
+    /** A working folder younger than this is left to the update that owns it. */
+    const SWEEP_MIN_AGE_SECONDS = 600;
+
+    /**
+     * Take the updater's lock. Returns the lock handle, null when no lock
+     * file can be used on this server (the caller proceeds), or false when
+     * another request holds it.
+     *
+     * @return resource|null|false
+     */
+    private static function acquireLock()
+    {
+        $h = @fopen(sys_get_temp_dir() . '/swz-updater-' . md5(self::whmcsRoot()) . '.lock', 'c');
+        if (!is_resource($h)) {
+            return null;
+        }
+        if (!@flock($h, LOCK_EX | LOCK_NB)) {
+            @fclose($h);
+            return false;
+        }
+        return $h;
+    }
+
+    /** @param resource|null|false $lock */
+    private static function releaseLock($lock): void
+    {
+        if (is_resource($lock)) {
+            @flock($lock, LOCK_UN);
+            @fclose($lock);
+        }
+    }
+
+    /**
+     * The sweep itself. $minAge > 0 skips working folders touched within
+     * that many seconds.
+     *
+     * @return string[]
+     */
+    private static function doSweep(int $minAge): array
+    {
+        $left = [];
+        try {
+            $root = self::whmcsRoot();
+            if ($root === '') {
+                return [];
+            }
+            foreach (self::ALLOWED_PREFIXES as $prefix) {
+                $live = $root . '/' . rtrim($prefix, '/');
+                $parent = dirname($live);
+                $items = is_dir($parent) ? @scandir($parent) : false;
+                if ($items === false) {
+                    continue;
+                }
+                // A set-aside copy is only ever removed while the module
+                // itself is in place beside it. If the module folder is
+                // missing, that copy may be the only one there is.
+                $liveInPlace = is_file($live . '/' . basename($live) . '.php');
+                foreach ($items as $item) {
+                    if (!preg_match(self::WORKING_DIR_PATTERN, $item)) {
+                        continue;
+                    }
+                    $dir = $parent . '/' . $item;
+                    if (is_link($dir) || !is_dir($dir)) {
+                        continue;
+                    }
+                    if (!$liveInPlace) {
+                        continue;
+                    }
+                    $closed = strpos($item, self::CLOSED_DIR_PREFIX) === 0;
+                    if ($minAge > 0 && (time() - max((int) @filectime($dir), (int) @filemtime($dir))) < $minAge) {
+                        if ($closed) {
+                            $left[] = $dir; // a known leftover: keep naming it
+                        }
+                        continue;
+                    }
+                    self::removeWorkingDir($dir);
+                    clearstatcache();
+                    if (is_dir($dir)) {
+                        $left[] = self::closeOff($dir, !$closed);
+                    }
+                }
+            }
+            $modules = $root . '/modules';
+            $items = is_dir($modules) ? @scandir($modules) : false;
+            if ($items !== false) {
+                foreach ($items as $item) {
+                    if (preg_match(self::BACKUP_DIR_PATTERN, $item) && is_dir($modules . '/' . $item) && !is_link($modules . '/' . $item)) {
+                        self::protectDir($modules . '/' . $item);
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            // best-effort
+        }
+        return $left;
+    }
+
+    /**
+     * Delete one of the updater's own working folders. Hard guard: the
+     * folder's name must match WORKING_DIR_PATTERN and it must sit directly
+     * in modules/servers or modules/addons of this WHMCS install — nothing
+     * else is ever deleted here. Links are removed, never followed.
+     */
+    private static function removeWorkingDir(string $dir): void
+    {
+        $root = self::whmcsRoot();
+        if ($root === '' || !preg_match(self::WORKING_DIR_PATTERN, basename($dir))) {
+            return;
+        }
+        $parent = realpath(dirname($dir));
+        $allowed = [];
+        foreach (self::ALLOWED_PREFIXES as $prefix) {
+            $p = realpath(dirname($root . '/' . rtrim($prefix, '/')));
+            if ($p !== false) {
+                $allowed[] = $p;
+            }
+        }
+        if ($parent === false || !in_array($parent, $allowed, true) || is_link($dir) || !is_dir($dir)) {
+            return;
+        }
+        self::deleteTree($dir);
+    }
+
+    /** Recursive delete below a folder removeWorkingDir() has vetted. */
+    private static function deleteTree(string $dir): void
+    {
+        $items = @scandir($dir);
+        if ($items === false) {
+            return;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $p = $dir . '/' . $item;
+            if (is_dir($p) && !is_link($p)) {
+                self::deleteTree($p);
+            } else {
+                @unlink($p);
+            }
+        }
+        @rmdir($dir);
+    }
+
+    /**
+     * A working folder PHP could not delete: take away what makes it
+     * reachable. Its scripts are removed where possible, deny files are
+     * written, and — the first time ($rename) — the folder gets a new random
+     * name that marks it as closed off. Returns the folder's final path.
+     */
+    private static function closeOff(string $dir, bool $rename = true): string
+    {
+        foreach (['promptbox.php', 'upgrade.php'] as $script) {
+            if (is_file($dir . '/swarmz/' . $script)) {
+                @unlink($dir . '/swarmz/' . $script);
+            }
+            if (is_file($dir . '/' . $script)) {
+                @unlink($dir . '/' . $script);
+            }
+        }
+        self::protectDir($dir);
+        if (!$rename) {
+            return $dir;
+        }
+        try {
+            $renamed = dirname($dir) . '/' . self::CLOSED_DIR_PREFIX . bin2hex(random_bytes(12));
+            if (@rename($dir, $renamed)) {
+                return $renamed;
+            }
+        } catch (\Throwable $e) {
+            // keep the current name
+        }
+        return $dir;
+    }
+
+    /**
+     * Write web-server deny files into a folder that holds a copy of the
+     * module (a backup). Existing files are left alone. Best-effort.
+     */
+    private static function protectDir(string $dir): void
+    {
+        if (!is_dir($dir) || is_link($dir)) {
+            return;
+        }
+        $htaccess = $dir . '/.htaccess';
+        if (!file_exists($htaccess)) {
+            @file_put_contents($htaccess,
+                "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+                . "<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n");
+        }
+        $index = $dir . '/index.html';
+        if (!file_exists($index)) {
+            @file_put_contents($index, '');
+        }
+    }
+
     private static function whmcsRoot(): string
     {
         if (defined('ROOTDIR') && is_dir(ROOTDIR)) {
@@ -734,11 +996,17 @@ class Updater
 
     private static function log(string $action, $request, $response): void
     {
-        if (!function_exists('logModuleCall')) {
-            return;
-        }
+        // The module's own log writer when it is loaded (it applies the
+        // module-wide redactions); otherwise WHMCS's logger directly.
         try {
-            logModuleCall('swarmz', $action, $request, $response, $response, ['sk_live_', 'sk_test_']);
+            if (class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers', false)
+                && is_callable(['\\WHMCS\\Module\\Server\\Swarmz\\Helpers', 'moduleLog'])) {
+                \WHMCS\Module\Server\Swarmz\Helpers::moduleLog($action, $request, $response);
+                return;
+            }
+            if (function_exists('logModuleCall')) {
+                logModuleCall('swarmz', $action, $request, $response, $response, ['sk_live_', 'sk_test_']);
+            }
         } catch (\Throwable $e) {
         }
     }

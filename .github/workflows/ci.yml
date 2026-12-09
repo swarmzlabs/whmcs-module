@@ -35,3 +35,5 @@ jobs:
           php test/express-harness.php
           php test/existing-customer-harness.php
           php test/cycle-sync-harness.php
+          php test/updater-sweep.php
+          php test/function-names.php

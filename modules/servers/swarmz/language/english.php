@@ -82,7 +82,7 @@ return [
     'close'        => 'Close',
 
     // Footer + errors
-    'usage_error'     => 'Couldn’t refresh usage just now:',
+    'usage_error'     => 'Couldn’t refresh usage just now.',
     'need_help'       => 'Need help?',
     'contact_support' => 'Contact support',
     'no_pools' => 'No credit allowances are included on this plan.',

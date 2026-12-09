@@ -60,7 +60,7 @@ return [
     'chip_monthly' => 'Mensuel',
     'no_packs' => 'Aucun pack disponible pour le moment.',
     'close' => 'Fermer',
-    'usage_error' => 'Impossible d’actualiser l’utilisation pour le moment :',
+    'usage_error' => 'Impossible d’actualiser l’utilisation pour le moment.',
     'need_help' => 'Besoin d’aide ?',
     'contact_support' => 'Contacter le support',
     'no_pools' => 'Cette formule n’inclut aucun crédit.',

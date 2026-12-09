@@ -10,7 +10,9 @@
  *      carries the key itself, ahead of its "sk_live_" prefix.
  *   2. The WHMCS $params bag (which carries the key in `serverpassword`) is
  *      reduced to a safe allowlist before it is logged.
- *   3. The key only ever goes to an https base URL (http is allowed for a
+ *   3. Sign-in links, tokens, passwords and prompt text are written to the
+ *      log as "[omitted]", wherever they sit in a logged structure.
+ *   4. The key only ever goes to an https base URL (http is allowed for a
  *      local development host only), and a bare server hostname is https even
  *      when the server's "Secure" checkbox is off.
  *
@@ -68,6 +70,27 @@ $check('cron secret never reaches the log', strpos($line, 'cron-secret-value') =
 
 $check('redactions() lists the key before the prefix',
     array_search($secret, Api::redactions(), true) < array_search('sk_live_', Api::redactions(), true));
+
+echo "\n--- sign-in links, tokens and prompts ---\n";
+$GLOBALS['__logged'] = [];
+Helpers::moduleLog('SSO', [
+    'external_ref'   => 'whmcs:42',
+    'initial_prompt' => 'Build me a private-looking prompt',
+    'nested'         => ['password2' => 'hunter2-value', 'serviceid' => 42],
+], [
+    'redirectTo' => 'https://app.example.invalid/sso?code=one-time-code-123',
+    'sso'        => ['redirect_url' => 'https://shop.example.invalid/oauth?access_token=tok-456', 'access_token' => 'tok-456', 'result' => 'success'],
+    'ok'         => true,
+]);
+$line = $GLOBALS['__logged'][0] ?? '';
+$check('sign-in link is not logged', strpos($line, 'one-time-code-123') === false, $line);
+$check('nested sign-in link and token are not logged', strpos($line, 'tok-456') === false, $line);
+$check('prompt text is not logged', strpos($line, 'private-looking') === false, $line);
+$check('nested password is not logged', strpos($line, 'hunter2-value') === false, $line);
+$check('ids and results stay readable', strpos($line, 'whmcs:42') !== false && strpos($line, 'success') !== false && strpos($line, '[omitted]') !== false, $line);
+$check('scrubForLog leaves scalars and empties alone',
+    Helpers::scrubForLog('plain') === 'plain'
+    && Helpers::scrubForLog(['token' => '', 'redirect' => null, 'prompt' => false]) === ['token' => '', 'redirect' => null, 'prompt' => false]);
 
 echo "\n--- \$params allowlist ---\n";
 $params = [

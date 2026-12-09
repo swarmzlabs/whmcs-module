@@ -66,6 +66,25 @@ namespace WHMCS\Database {
             return new FakeSchema();
         }
 
+        /** @var bool the database's named lock is held by another request */
+        public static $lockBusy = false;
+
+        /** @var array<int,string> every lock statement asked for, with its name */
+        public static $lockLog = [];
+
+        /** Only what the named lock needs: GET_LOCK / RELEASE_LOCK through selectOne(). */
+        public static function connection()
+        {
+            return new class {
+                public function selectOne(string $sql, array $bindings = [])
+                {
+                    $take = stripos($sql, 'GET_LOCK') !== false;
+                    Capsule::$lockLog[] = ($take ? 'get:' : 'release:') . ($bindings[0] ?? '');
+                    return (object) ['l' => ($take && Capsule::$lockBusy) ? 0 : 1];
+                }
+            };
+        }
+
         public static function nextId(string $table): int
         {
             $id = (self::$autoInc[$table] ?? 0) + 1;
@@ -162,6 +181,12 @@ namespace WHMCS\Database {
             return $this;
         }
 
+        public function whereNotIn(string $col, array $vals): self
+        {
+            $this->wheres[] = [self::unqualify($col), 'notin', $vals];
+            return $this;
+        }
+
         public function whereNull(string $col): self
         {
             $this->wheres[] = [self::unqualify($col), 'null', null];
@@ -234,6 +259,11 @@ namespace WHMCS\Database {
                         break;
                     case 'in':
                         if (!in_array($rv, $val)) {
+                            return false;
+                        }
+                        break;
+                    case 'notin':
+                        if (in_array($rv, $val)) {
                             return false;
                         }
                         break;
@@ -595,6 +625,8 @@ namespace {
     }
 
     // ===================================================================
+    $_SESSION['uid'] = CLIENT; // the signed-in client account
+
     // 0. Settings readers.
     // ===================================================================
     echo "--- settings readers ---\n";
@@ -619,8 +651,23 @@ namespace {
 
     $loginUrl = PromptBox::loginUrl(TOKEN);
     $check('loginUrl.shape', $loginUrl === SYSTEM_URL . '/index.php?rp=/login&swzp=' . TOKEN . '&goto=' . rawurlencode('clientarea.php?swzp=' . TOKEN), $loginUrl);
+    $check('continueUrl.shape', PromptBox::continueUrl(TOKEN) === SYSTEM_URL . '/modules/addons/swarmz/promptbox.php?a=go&swzp=' . TOKEN, PromptBox::continueUrl(TOKEN));
+    $check('continueTarget.loggedOut', PromptBox::continueTarget(TOKEN, false) === $loginUrl);
+    $check('continueTarget.loggedIn', PromptBox::continueTarget(TOKEN, true) === SYSTEM_URL . '/clientarea.php?swzp=' . TOKEN);
+    $check('continueTarget.notAToken', PromptBox::continueTarget('https://example.com/', true) === SYSTEM_URL . '/clientarea.php'
+        && PromptBox::continueTarget('', false) === SYSTEM_URL . '/clientarea.php'
+        && PromptBox::continueTarget(TOKEN . '&x=1', true) === SYSTEM_URL . '/clientarea.php');
+    $check('continueUrl.cartShape', PromptBox::continueUrl(TOKEN, PID_FREE) === SYSTEM_URL . '/modules/addons/swarmz/promptbox.php?a=go&pid=' . PID_FREE . '&swzp=' . TOKEN, PromptBox::continueUrl(TOKEN, PID_FREE));
+    $check('continueTarget.cart', PromptBox::continueTarget(TOKEN, false, PID_FREE) === PromptBox::cartUrl(PID_FREE, TOKEN)
+        && PromptBox::continueTarget(TOKEN, true, PID_FREE) === PromptBox::cartUrl(PID_FREE, TOKEN));
+    $check('continueTarget.cartNotAToken', PromptBox::continueTarget('"><script>', false, PID_FREE) === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_FREE);
     $check('cartUrl.withToken', PromptBox::cartUrl(PID_FREE, TOKEN) === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_FREE . '&swzp=' . TOKEN);
     $check('cartUrl.withoutToken', PromptBox::cartUrl(PID_FREE, '') === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_FREE);
+    $otherToken = str_repeat('b', 32);
+    $check('ridesWithCart.cameInWithAPlan', PromptBox::ridesWithCart(TOKEN, TOKEN) === true);
+    $check('ridesWithCart.tokenFromALoginLink', PromptBox::ridesWithCart(TOKEN, '') === false);
+    $check('ridesWithCart.anotherPrompt', PromptBox::ridesWithCart(TOKEN, $otherToken) === false);
+    $check('ridesWithCart.noToken', PromptBox::ridesWithCart('', '') === false);
 
     // ===================================================================
     // 1. Schema: both new tables created, idempotently.
@@ -680,15 +727,83 @@ namespace {
     $check('order.regdateTieHigherIdFirst', $ids(ExistingCustomer::orderByPolicy(ExistingCustomer::eligibleServices(CLIENT), 'newest')) === [712, 711]);
 
     // ===================================================================
-    // 4. recent policy end to end: SSO into the last-launched workspace WITH
-    //    the prompt; intent consumed; launch + diagnostics recorded.
+    // 3b. Arrival (resolve): a prompt that comes in with a page load is
+    //     never built and never ordered — the customer is sent to the
+    //     chooser (or the cart), and nothing else happens.
+    // ===================================================================
+    echo "\n--- arrival never builds or orders ---\n";
+    foreach (['recent', 'newest', 'oldest', 'ask'] as $arrivalPolicy) {
+        seed(['policy' => $arrivalPolicy]);
+        seedThreeWorkspaces();
+        seedIntent();
+        $rec = new Recorder();
+        $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+        $check("arrival.$arrivalPolicy.choose", ($r['action'] ?? '') === 'choose' && ($r['url'] ?? '') === SYSTEM_URL . '/index.php?m=swarmz&a=choose', var_export($r, true));
+        $check("arrival.$arrivalPolicy.noSsoNoOrderNoUsage", count($rec->sso) === 0 && count($rec->calls) === 0 && count($rec->usage) === 0, json_encode($rec->events));
+        $check("arrival.$arrivalPolicy.intentUntouched", empty(intent()['used_at']) && empty(intent()['service_id']) && empty($r['clear_token']));
+        $check("arrival.$arrivalPolicy.diag", (lastLogin()['outcome'] ?? '') === 'chooser');
+    }
+    seed(['policy' => 'newest']);
+    seedThreeWorkspaces();
+    seedIntent();
+    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx(new Recorder()));
+    $check('arrival.candidatesInPolicyOrder', $ids($r['candidates'] ?? []) === [703, 702, 701], json_encode($ids($r['candidates'] ?? [])));
+
+    // No workspace + free starter: the order waits for the customer's click.
+    seed(['starter' => (string) PID_FREE]);
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $check('arrival.freeStarter.choose', ($r['action'] ?? '') === 'choose' && ($r['candidates'] ?? null) === [], var_export($r, true));
+    $check('arrival.freeStarter.noOrderPlaced', count($rec->calls) === 0 && count($rec->sso) === 0 && empty(intent()['used_at']) && empty(intent()['service_id']), json_encode($rec->events));
+
+    // No workspace + paid starter: straight to the cart, as before.
+    seed(['starter' => (string) PID_MONTHLY]);
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $check('arrival.paidStarter.cart', ($r['action'] ?? '') === 'redirect' && ($r['outcome'] ?? '') === 'cart' && count($rec->calls) === 0, var_export($r, true));
+
+    // The chooser's list: no-credit workspaces left off, policy order.
+    seed(['policy' => 'newest']);
+    seedThreeWorkspaces();
+    $rec = new Recorder();
+    $list = ExistingCustomer::chooserList(CLIENT, makeCtx($rec, [], [703 => 0.0, 702 => 12.5, 701 => 3.0]));
+    $check('chooserList.filtersAndOrders', $ids($list) === [702, 701], json_encode($ids($list)));
+    $check('chooserList.otherClientEmpty', ExistingCustomer::chooserList(OTHER_CLIENT, makeCtx(new Recorder())) === []);
+
+    // A user of the account without the sign-on / order permission.
+    $denySso = function (string $perm): bool { return $perm !== 'productsso'; };
+    $denyOrders = function (string $perm): bool { return $perm !== 'orders'; };
+    seed(['policy' => 'recent']);
+    seedThreeWorkspaces();
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec) + ['may' => $denySso]);
+    $check('permission.confirmNeedsSso', ($r['action'] ?? '') === 'none' && ($r['reason'] ?? '') === 'not_permitted' && count($rec->sso) === 0, var_export($r, true));
+    $rec = new Recorder();
+    $r = ExistingCustomer::launchService(CLIENT, 701, TOKEN, makeCtx($rec) + ['may' => $denySso]);
+    $check('permission.launchNeedsSso', ($r['reason'] ?? '') === 'not_permitted' && count($rec->sso) === 0 && empty(intent()['used_at']), var_export($r, true));
+    $rec = new Recorder();
+    $r = ExistingCustomer::autoOpenAfterCheckout(CLIENT, '', 701, makeCtx($rec) + ['may' => $denySso]);
+    $check('permission.autoOpenNeedsSso', ($r['reason'] ?? '') === 'not_permitted' && count($rec->sso) === 0, var_export($r, true));
+    seed(['starter' => (string) PID_FREE]);
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec) + ['may' => $denyOrders]);
+    $check('permission.starterNeedsOrders', ($r['outcome'] ?? '') === 'cart' && count($rec->calls) === 0, var_export($r, true));
+
+    // ===================================================================
+    // 4. recent policy end to end (the customer's confirming click): SSO
+    //    into the last-launched workspace WITH the prompt; intent consumed;
+    //    launch + diagnostics recorded.
     // ===================================================================
     echo "\n--- recent: end to end ---\n";
     seed(['policy' => 'recent']);
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec));
     $check('recent.redirect', ($r['action'] ?? '') === 'redirect' && ($r['url'] ?? '') === 'https://app.example.invalid/sso/702', var_export($r, true));
     $check('recent.clearsToken', !empty($r['clear_token']));
     $check('recent.outcome', ($r['outcome'] ?? '') === 'opened' && ($r['service_id'] ?? 0) === 702);
@@ -704,9 +819,9 @@ namespace {
 
     // A second page load with the same (now used) token does nothing.
     $rec2 = new Recorder();
-    $r2 = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec2));
+    $r2 = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec2));
     $check('recent.usedTokenIsInert', ($r2['action'] ?? '') === 'none' && ($r2['reason'] ?? '') === 'no_intent' && count($rec2->sso) === 0, var_export($r2, true));
-    $check('unknownToken.none', (ExistingCustomer::resolve(CLIENT, str_repeat('0', 32), makeCtx(new Recorder()))['action'] ?? '') === 'none');
+    $check('unknownToken.none', (ExistingCustomer::confirm(CLIENT, str_repeat('0', 32), makeCtx(new Recorder()))['action'] ?? '') === 'none');
 
     // ===================================================================
     // 5. newest / oldest end to end.
@@ -716,14 +831,14 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec));
     $check('newest.picks703', ($r['service_id'] ?? 0) === 703, var_export($r, true));
 
     seed(['policy' => 'oldest']);
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec));
     $check('oldest.picks701', ($r['service_id'] ?? 0) === 701, var_export($r, true));
 
     // ===================================================================
@@ -734,7 +849,7 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [703 => 0.0, 702 => 12.5, 701 => 3.0]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [], [703 => 0.0, 702 => 12.5, 701 => 3.0]));
     $check('capacity.skipsZeroCredit', ($r['service_id'] ?? 0) === 702, var_export($r, true));
     $check('capacity.zeroOneNeverSsoed', count($rec->sso) === 1 && $rec->sso[0]['sid'] === 702);
 
@@ -742,21 +857,21 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [])); // every read fails → keep all
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [], [])); // every read fails → keep all
     $check('capacity.readFailureKeepsAll', ($r['service_id'] ?? 0) === 703, var_export($r, true));
 
     seed(['policy' => 'newest']);
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [701 => 0.0, 702 => 0.0, 703 => 0.0]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [], [701 => 0.0, 702 => 0.0, 703 => 0.0]));
     $check('capacity.allZeroKeepsUnfilteredList', ($r['service_id'] ?? 0) === 703, var_export($r, true));
 
     seed(['policy' => 'newest']);
     seedService(701, CLIENT, PID_MONTHLY, 'Active', '2026-01-01', 'tenant-701');
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [701 => 0.0]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [], [701 => 0.0]));
     $check('capacity.singleCandidateSkipsUsageRead', count($rec->usage) === 0 && ($r['service_id'] ?? 0) === 701, json_encode($rec->usage));
 
     seed(['policy' => 'newest']);
@@ -765,7 +880,7 @@ namespace {
     }
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [726 => 0.0]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [], [726 => 0.0]));
     $check('capacity.sixCandidatesSkipsUsageRead', count($rec->usage) === 0 && ($r['service_id'] ?? 0) === 726, json_encode($rec->usage));
 
     // creditsAvailableFromUsage — the platform-usage → number mapping.
@@ -788,7 +903,7 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [703 => ['ok' => false, 'status' => 409, 'error' => 'suspended']]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [703 => ['ok' => false, 'status' => 409, 'error' => 'suspended']]));
     $check('fallback.409TriesNext', ($r['service_id'] ?? 0) === 702 && ($r['action'] ?? '') === 'redirect', var_export($r, true));
     $check('fallback.ssoOrder', array_column($rec->sso, 'sid') === [703, 702], json_encode(array_column($rec->sso, 'sid')));
     $check('fallback.intentConsumedBySecond', (int) (intent()['service_id'] ?? 0) === 702 && !empty(intent()['used_at']));
@@ -798,14 +913,14 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [703 => ['ok' => false, 'status' => 410, 'error' => 'terminated'], 702 => ['ok' => false, 'status' => 409, 'error' => 'suspended']]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [703 => ['ok' => false, 'status' => 410, 'error' => 'terminated'], 702 => ['ok' => false, 'status' => 409, 'error' => 'suspended']]));
     $check('fallback.410Then409ThenThird', ($r['service_id'] ?? 0) === 701, var_export($r, true));
 
     seed(['policy' => 'newest']);
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [703 => ['ok' => false, 'status' => 502, 'error' => 'bad_gateway']]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [703 => ['ok' => false, 'status' => 502, 'error' => 'bad_gateway']]));
     $check('fallback.otherFailureStops', ($r['action'] ?? '') === 'none' && ($r['reason'] ?? '') === 'sso_failed' && count($rec->sso) === 1, var_export($r, true));
     $check('fallback.otherFailureKeepsIntent', empty(intent()['used_at']) && empty(intent()['service_id']));
     $check('fallback.otherFailureDiag', (lastLogin()['outcome'] ?? '') === 'failed');
@@ -814,7 +929,7 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $refuse = ['ok' => false, 'status' => 409, 'error' => 'suspended'];
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx(new Recorder(), [701 => $refuse, 702 => $refuse, 703 => $refuse]));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx(new Recorder(), [701 => $refuse, 702 => $refuse, 703 => $refuse]));
     $check('fallback.allRefusedIsNone', ($r['action'] ?? '') === 'none' && ($r['reason'] ?? '') === 'all_refused', var_export($r, true));
     $check('fallback.allRefusedKeepsIntent', empty(intent()['used_at']));
 
@@ -837,7 +952,7 @@ namespace {
             return ['result' => 'success'];
         },
     ]);
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, $ctx);
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, $ctx);
     $check('starter.redirect', ($r['action'] ?? '') === 'redirect' && ($r['url'] ?? '') === 'https://app.example.invalid/sso/777', var_export($r, true));
     $check('starter.outcome', ($r['outcome'] ?? '') === 'new_workspace' && ($r['service_id'] ?? 0) === 777 && !empty($r['clear_token']));
     // bind BEFORE AcceptOrder (so CreateAccount finds the prompt); the consume
@@ -860,7 +975,7 @@ namespace {
     seedIntent();
     Capsule::$store['tblcustomfieldsvalues'][] = ['fieldid' => 1, 'relid' => 778, 'value' => 'tenant-778'];
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [], [
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec, [], [], [
         'AddOrder'    => ['result' => 'success', 'orderid' => 901, 'productids' => '778'],
         'AcceptOrder' => function () {
             Capsule::$store['tblhosting'][] = ['id' => 778, 'userid' => CLIENT, 'packageid' => PID_FREE, 'domainstatus' => 'Active', 'regdate' => date('Y-m-d'), 'orderid' => 901];
@@ -875,7 +990,7 @@ namespace {
     seedIntent();
     Capsule::$store['tblcustomfieldsvalues'][] = ['fieldid' => 1, 'relid' => 779, 'value' => 'tenant-779'];
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [], [
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec, [], [], [
         'AddOrder'    => ['result' => 'success', 'orderid' => 902, 'productids' => '779'],
         'AcceptOrder' => function () {
             Capsule::$store['tblhosting'][] = ['id' => 779, 'userid' => CLIENT, 'packageid' => PID_ZERO_PRICED, 'domainstatus' => 'Active', 'regdate' => date('Y-m-d'), 'orderid' => 902];
@@ -892,7 +1007,7 @@ namespace {
     seed(['starter' => (string) PID_FREE]);
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [], [
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec, [], [], [
         'AddOrder' => ['result' => 'error', 'message' => 'Payment method not set'],
     ]));
     $check('starter.addOrderFailureFallsBackToCart', ($r['action'] ?? '') === 'redirect' && ($r['url'] ?? '') === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_FREE . '&swzp=' . TOKEN, var_export($r, true));
@@ -904,14 +1019,14 @@ namespace {
     seedIntent();
     Capsule::$store['tblpaymentgateways'] = [];
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec));
     $check('starter.noGatewayGoesToCart', ($r['outcome'] ?? '') === 'cart' && count($rec->calls) === 0, var_export($r, true));
 
     // Provisioned but no tenant yet (slow provision) → service page, token stays bound for CreateAccount.
     seed(['starter' => (string) PID_FREE]);
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec, [], [], [
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec, [], [], [
         'AddOrder' => ['result' => 'success', 'orderid' => 903, 'productids' => '780'],
     ]));
     $check('starter.noTenantLandsOnServicePage', ($r['url'] ?? '') === SYSTEM_URL . '/clientarea.php?action=productdetails&id=780' && count($rec->sso) === 0, var_export($r, true));
@@ -924,7 +1039,7 @@ namespace {
     seed(['starter' => (string) PID_MONTHLY]);
     seedIntent(TOKEN, PROMPT, PID_FREE);
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec));
     $check('paidStarter.cartWithStarterPid', ($r['action'] ?? '') === 'redirect' && ($r['url'] ?? '') === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_MONTHLY . '&swzp=' . TOKEN, var_export($r, true));
     $check('paidStarter.noOrderPlaced', count($rec->calls) === 0 && count($rec->sso) === 0);
     $check('paidStarter.tokenKept', empty($r['clear_token']) && empty(intent()['used_at']));
@@ -932,20 +1047,20 @@ namespace {
 
     seed(['starter' => '']);
     seedIntent(TOKEN, PROMPT, PID_FREE);
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx(new Recorder()));
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx(new Recorder()));
     $check('unsetStarter.cartWithIntentPid', ($r['url'] ?? '') === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_FREE . '&swzp=' . TOKEN, var_export($r, true));
 
     seed(['starter' => (string) PID_NOT_SWARMZ]); // misconfigured → treated as unset
     seedIntent(TOKEN, PROMPT, PID_FREE);
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec));
     $check('nonSwarmzStarter.cartWithIntentPid', ($r['url'] ?? '') === SYSTEM_URL . '/cart.php?a=add&pid=' . PID_FREE . '&swzp=' . TOKEN && count($rec->calls) === 0, var_export($r, true));
 
     // Only non-eligible services (suspended) → same zero-workspace branch.
     seed(['starter' => '']);
     seedService(690, CLIENT, PID_MONTHLY, 'Suspended', '2026-01-01', 'tenant-690');
     seedIntent(TOKEN, PROMPT, PID_FREE);
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx(new Recorder()));
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx(new Recorder()));
     $check('suspendedOnly.goesToCart', ($r['outcome'] ?? '') === 'cart', var_export($r, true));
 
     // ===================================================================
@@ -956,7 +1071,7 @@ namespace {
     seedThreeWorkspaces();
     seedIntent();
     $rec = new Recorder();
-    $r = ExistingCustomer::resolve(CLIENT, TOKEN, makeCtx($rec));
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec));
     $check('ask.choose', ($r['action'] ?? '') === 'choose' && ($r['url'] ?? '') === SYSTEM_URL . '/index.php?m=swarmz&a=choose', var_export($r, true));
     $check('ask.candidatesOrderedRecent', $ids($r['candidates'] ?? []) === [702, 701, 703], json_encode($ids($r['candidates'] ?? [])));
     $check('ask.noSsoNoConsume', count($rec->sso) === 0 && empty(intent()['used_at']) && empty($r['clear_token']));
@@ -987,6 +1102,201 @@ namespace {
     $check('ask.startNewNothingToOrder', ($r['action'] ?? '') === 'none', var_export($r, true));
 
     // ===================================================================
+    // 10b. A click does what was clicked.
+    // ===================================================================
+    echo "\n--- a click does what was clicked ---\n";
+    // "Build it here" never places an order, even with no workspace left.
+    seed(['policy' => 'recent', 'starter' => (string) PID_FREE]);
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec), 701);
+    $check('click.buildHereNeverOrders', ($r['action'] ?? '') === 'none' && ($r['reason'] ?? '') === 'no_workspace'
+        && callOf($rec, 'AddOrder') === null && count($rec->sso) === 0, var_export($r, true));
+
+    // The clicked row is opened first, whatever the policy would pick.
+    seed(['policy' => 'recent']);
+    seedThreeWorkspaces();
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec), 703);
+    $check('click.clickedRowFirst', ($r['action'] ?? '') === 'redirect' && ($r['service_id'] ?? 0) === 703
+        && ($rec->sso[0]['sid'] ?? 0) === 703, var_export($r, true));
+
+    // A row that is not this client's is refused before anything is called.
+    seed(['policy' => 'recent']);
+    seedThreeWorkspaces();
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec), 607);
+    $check('click.foreignRowRefused', ($r['action'] ?? '') === 'none' && ($r['reason'] ?? '') === 'not_eligible'
+        && count($rec->sso) === 0 && count($rec->usage) === 0 && empty(intent()['used_at']), var_export($r, true));
+
+    // The host switched to "No preference" after the page was shown: the
+    // clicked row still opens.
+    seed(['policy' => 'ask']);
+    seedThreeWorkspaces();
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec), 701);
+    $check('click.noPreferenceStillOpensClickedRow', ($r['action'] ?? '') === 'redirect' && ($r['service_id'] ?? 0) === 701, var_export($r, true));
+
+    // Free starter, but three started since yesterday already → the cart.
+    seed(['policy' => 'recent', 'starter' => (string) PID_FREE]);
+    seedIntent();
+    foreach ([781, 782, 783] as $sid) {
+        Capsule::$store['tblhosting'][] = ['id' => $sid, 'userid' => CLIENT, 'packageid' => PID_FREE, 'domainstatus' => 'Pending', 'regdate' => date('Y-m-d'), 'orderid' => 0];
+    }
+    $rec = new Recorder();
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec));
+    $check('starter.dailyNumberReachedGoesToCart', ($r['outcome'] ?? '') === 'cart' && callOf($rec, 'AddOrder') === null, var_export($r, true));
+
+    // A retired starter is not set up on the spot.
+    seed(['policy' => 'recent', 'starter' => (string) PID_FREE]);
+    seedIntent();
+    foreach (Capsule::$store['tblproducts'] as $i => $row) {
+        if ((int) $row['id'] === PID_FREE) {
+            Capsule::$store['tblproducts'][$i]['retired'] = 1;
+        }
+    }
+    $rec = new Recorder();
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec));
+    $check('starter.retiredGoesToCart', ($r['outcome'] ?? '') === 'cart' && callOf($rec, 'AddOrder') === null, var_export($r, true));
+
+    // The order turns out to carry a charge → cancelled, nothing accepted or
+    // set up, the prompt kept for the cart.
+    seed(['policy' => 'recent', 'starter' => (string) PID_FREE]);
+    seedIntent();
+    Capsule::$store['tblinvoices'][] = ['id' => 55, 'total' => '4.00'];
+    $rec = new Recorder();
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec, [], [], [
+        'AddOrder' => ['result' => 'success', 'orderid' => 905, 'invoiceid' => 55, 'productids' => '785'],
+    ]));
+    $check('starter.chargedOrderGoesToCart', ($r['outcome'] ?? '') === 'cart' && callOf($rec, 'AcceptOrder') === null
+        && (callOf($rec, 'CancelOrder')['orderid'] ?? 0) === 905 && count($rec->sso) === 0, var_export($r, true));
+    $check('starter.chargedOrderKeepsPrompt', empty(intent()['used_at']) && empty($r['clear_token']));
+    $check('order.amountAboveZeroIsACharge', (function () {
+        Capsule::$store['tblorders'][] = ['id' => 906, 'userid' => CLIENT, 'amount' => '9.50', 'invoiceid' => 0, 'date' => date('Y-m-d H:i:s'), 'status' => 'Pending'];
+        Capsule::$store['tblorders'][] = ['id' => 907, 'userid' => CLIENT, 'amount' => '0.00', 'invoiceid' => 0, 'date' => date('Y-m-d H:i:s'), 'status' => 'Pending'];
+        return ExpressSignup::orderIsCharged([], 906) === true && ExpressSignup::orderIsCharged(['invoiceid' => 0], 907) === false;
+    })());
+
+    // The clicked row is opened whatever its balance; the list is only
+    // thinned out when the policy does the picking.
+    seed(['policy' => 'recent']);
+    seedThreeWorkspaces();
+    seedIntent();
+    $rec = new Recorder();
+    $r = ExistingCustomer::confirm(CLIENT, TOKEN, makeCtx($rec, [], [703 => 0.0, 702 => 5.0, 701 => 5.0]), 703);
+    $check('click.rowWithNoCreditsStillOpens', ($r['action'] ?? '') === 'redirect' && ($r['service_id'] ?? 0) === 703
+        && count($rec->usage) === 0, var_export($r, true));
+
+    // One starter order per account at a time: the count and the order are
+    // one step under the database's named lock.
+    seed(['policy' => 'recent', 'starter' => (string) PID_FREE]);
+    seedIntent();
+    Capsule::$lockLog = [];
+    Capsule::$lockBusy = true;
+    $rec = new Recorder();
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec));
+    $check('starter.busyAccountGoesToCart', ($r['outcome'] ?? '') === 'cart' && callOf($rec, 'AddOrder') === null, var_export($r, true));
+    Capsule::$lockBusy = false;
+    Capsule::$lockLog = [];
+    Capsule::$store['tblcustomfieldsvalues'][] = ['fieldid' => 1, 'relid' => 791, 'value' => 'tenant-791'];
+    $rec = new Recorder();
+    $r = ExistingCustomer::startNew(CLIENT, TOKEN, makeCtx($rec, [], [], [
+        'AddOrder'    => ['result' => 'success', 'orderid' => 911, 'invoiceid' => 0, 'productids' => '791'],
+        'AcceptOrder' => function (array $params) {
+            Capsule::$store['tblhosting'][] = ['id' => 791, 'userid' => CLIENT, 'packageid' => PID_FREE, 'domainstatus' => 'Active', 'regdate' => date('Y-m-d'), 'orderid' => 911];
+            return ['result' => 'success'];
+        },
+    ]));
+    $check('starter.lockTakenThenReleased', ($r['outcome'] ?? '') === 'new_workspace'
+        && Capsule::$lockLog === ['get:swz_starter_' . CLIENT, 'release:swz_starter_' . CLIENT], json_encode(Capsule::$lockLog));
+
+    // ===================================================================
+    // 10c. Account users and their permissions.
+    // ===================================================================
+    echo "\n--- account users ---\n";
+    $H = '\\WHMCS\\Module\\Server\\Swarmz\\Helpers';
+    Capsule::$store['tblusers_clients'] = [
+        ['auth_user_id' => 11, 'client_id' => CLIENT, 'owner' => 1, 'permissions' => ''],
+        ['auth_user_id' => 12, 'client_id' => CLIENT, 'owner' => 0, 'permissions' => 'products,productsso,invoices'],
+        ['auth_user_id' => 13, 'client_id' => CLIENT, 'owner' => 0, 'permissions' => '["tickets","orders"]'],
+    ];
+    $check('users.ownerMayEverything', $H::userMayOnClient(11, CLIENT, 'orders') && $H::userMayOnClient(11, CLIENT, 'productsso'));
+    $check('users.listedPermissionOnly', $H::userMayOnClient(12, CLIENT, 'productsso') && !$H::userMayOnClient(12, CLIENT, 'orders'));
+    $check('users.jsonListRead', $H::userMayOnClient(13, CLIENT, 'orders') && !$H::userMayOnClient(13, CLIENT, 'productsso'));
+    $check('users.notLinkedRefused', !$H::userMayOnClient(99, CLIENT, 'productsso'));
+    $check('users.otherAccountRefused', !$H::userMayOnClient(12, CLIENT + 1, 'productsso'));
+    $check('users.permissionListShapes', $H::permissionList(['permission' => ['Profile', 'orders']]) === ['profile', 'orders']
+        && $H::permissionList(' a , b ,, ') === ['a', 'b'] && $H::permissionList(null) === []);
+
+    // Where WHMCS does not say which user is signed in: an account with one
+    // login is that login's; an account with several users is refused.
+    $_SESSION['uid'] = CLIENT;
+    $check('users.unknownUserOnSharedAccountRefused', $H::clientHasSeveralUsers(CLIENT) && !$H::sessionUserMay('productsso'));
+    Capsule::$store['tblusers_clients'] = [['auth_user_id' => 11, 'client_id' => CLIENT, 'owner' => 1, 'permissions' => '']];
+    $check('users.singleLoginAccountAllowed', !$H::clientHasSeveralUsers(CLIENT) && $H::sessionUserMay('productsso'));
+    unset($_SESSION['uid']);
+    $check('users.noClientSessionRefused', !$H::sessionUserMay('productsso'));
+    $check('users.noLoginOfAnyKind', $H::browserHasNoLogin());
+    $_SESSION['adminid'] = 1;
+    $check('users.adminSessionIsALogin', !$H::browserHasNoLogin());
+    unset($_SESSION['adminid']);
+    $_SESSION['uid'] = CLIENT;
+    $check('users.clientSessionIsALogin', !$H::browserHasNoLogin());
+    unset(Capsule::$store['tblusers_clients']);
+    $check('users.noUsersTableOneLoginPerAccount', !$H::clientHasSeveralUsers(CLIENT) && $H::sessionUserMay('orders'));
+
+    // ===================================================================
+    // 10d. A prompt is attached to an order only once the cart showed it.
+    // ===================================================================
+    echo "\n--- a prompt the cart has shown ---\n";
+    seed(['policy' => 'recent']);
+    seedThreeWorkspaces();
+    unset($_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+    $check('bind.notShownNotBound', !PromptBox::sessionMayBind(TOKEN, 701));
+    $_SESSION[PromptBox::SESSION_SHOWN_KEY] = str_repeat('9', 32);
+    $check('bind.anotherPromptShownNotBound', !PromptBox::sessionMayBind(TOKEN, 701));
+    $_SESSION[PromptBox::SESSION_SHOWN_KEY] = TOKEN;
+    $check('bind.shownAndOwnService', PromptBox::sessionMayBind(TOKEN, 701));
+    $check('bind.foreignServiceNotBound', !PromptBox::sessionMayBind(TOKEN, 607));
+    $check('bind.unknownServiceNotBound', !PromptBox::sessionMayBind(TOKEN, 99999));
+    foreach (Capsule::$store['tblhosting'] as $i => $row) {
+        if ((int) $row['id'] === 701) {
+            Capsule::$store['tblhosting'][$i]['regdate'] = date('Y-m-d', time() - 10 * 86400);
+        }
+        if ((int) $row['id'] === 702) {
+            Capsule::$store['tblhosting'][$i]['regdate'] = date('Y-m-d');
+        }
+    }
+    $check('bind.provisioningOnlyAJustOrderedService', !PromptBox::sessionMayBind(TOKEN, 701, true) && PromptBox::sessionMayBind(TOKEN, 702, true));
+    unset($_SESSION['uid']);
+    $check('bind.provisioningNeedsTheClientSession', !PromptBox::sessionMayBind(TOKEN, 702, true));
+    // A session that names no client: only a service registered just now.
+    $check('bind.noClientSessionOnlyAJustOrderedService', PromptBox::sessionMayBind(TOKEN, 702) && !PromptBox::sessionMayBind(TOKEN, 701));
+    $_SESSION['uid'] = CLIENT;
+
+    // A pack's invoice line that comes to nothing counts as a free pack.
+    Capsule::$store['tblinvoiceitems'] = [
+        ['invoiceid' => 70, 'type' => 'Addon', 'relid' => 41, 'amount' => '0.00'],
+        ['invoiceid' => 71, 'type' => 'Addon', 'relid' => 42, 'amount' => '9.00'],
+    ];
+    $check('pack.zeroLineIsFree', $H::invoiceLineIsFree(70, 41) && !$H::invoiceLineIsFree(71, 42));
+    // …and of several instances of one pack on a service, the first is the
+    // one that counts — whatever state the others are in.
+    Capsule::$store['tblhostingaddons'] = [
+        ['id' => 41, 'hostingid' => 701, 'addonid' => 9, 'status' => 'Pending', 'orderid' => 1],
+        ['id' => 43, 'hostingid' => 701, 'addonid' => 9, 'status' => 'Active', 'orderid' => 2],
+        ['id' => 44, 'hostingid' => 702, 'addonid' => 9, 'status' => 'Active', 'orderid' => 3],
+        ['id' => 45, 'hostingid' => 703, 'addonid' => 9, 'status' => 'Fraud', 'orderid' => 4],
+        ['id' => 46, 'hostingid' => 703, 'addonid' => 9, 'status' => 'Pending', 'orderid' => 5],
+    ];
+    $check('pack.firstInstanceOnly', $H::isFirstPackInstance(701, 9, 41) && !$H::isFirstPackInstance(701, 9, 43)
+        && $H::isFirstPackInstance(702, 9, 44));
+    $check('pack.fraudInstanceNeverCounts', $H::isFirstPackInstance(703, 9, 46));
+
+    // ===================================================================
     // 11. Auto-open after classic checkout (no initial_prompt on the SSO).
     // ===================================================================
     echo "\n--- auto-open after checkout ---\n";
@@ -999,6 +1309,16 @@ namespace {
     $check('autoopen.ssoWithoutPrompt', count($rec->sso) === 1 && $rec->sso[0]['sid'] === 777 && $rec->sso[0]['prompt'] === null, var_export($rec->sso, true));
     $check('autoopen.outcome', ($r['outcome'] ?? '') === 'checkout_open' && (lastLogin()['outcome'] ?? '') === 'checkout_open');
     $check('autoopen.launchRecorded', launchOf(777) !== null);
+
+    // The workspace was set up before the prompt was bound to it: the
+    // prompt is still unused, so it goes along with the sign-in.
+    seed();
+    seedService(787, CLIENT, PID_FREE, 'Active', date('Y-m-d'), 'tenant-787');
+    seedIntent(TOKEN, PROMPT, PID_FREE, 787); // bound, not used
+    $rec = new Recorder();
+    $r = ExistingCustomer::autoOpenAfterCheckout(CLIENT, '', 787, makeCtx($rec));
+    $check('autoopen.unusedPromptGoesAlong', ($r['action'] ?? '') === 'redirect' && ($rec->sso[0]['prompt'] ?? null) === PROMPT
+        && !empty(intent()['used_at']), var_export($rec->sso, true));
 
     // Session-bound service id when the token is already gone from the session.
     seed();
@@ -1036,7 +1356,7 @@ namespace {
     seedIntent();
     $threw = false;
     try {
-        $r = ExistingCustomer::resolve(CLIENT, TOKEN, [
+        $r = ExistingCustomer::confirm(CLIENT, TOKEN, [
             'sso' => function () { throw new \RuntimeException('boom'); },
             'usage' => function () { return null; },
             'localApi' => function () { return ['result' => 'success']; },
@@ -1056,6 +1376,14 @@ namespace {
         }
     }
     $check('log.noKeyLeak', $leak === false);
+
+    // Last of all (the constant stays for the rest of the run): a request
+    // in the admin area never attaches a session's prompt to a service.
+    $_SESSION[PromptBox::SESSION_SHOWN_KEY] = TOKEN;
+    $_SESSION['uid'] = CLIENT;
+    $before = PromptBox::sessionMayBind(TOKEN, 702);
+    define('ADMINAREA', true);
+    $check('bind.neverFromTheAdminArea', $before === true && PromptBox::sessionMayBind(TOKEN, 702) === false);
 
     echo "\n";
     if ($failed > 0) {

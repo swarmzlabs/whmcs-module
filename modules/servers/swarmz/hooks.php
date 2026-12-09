@@ -124,8 +124,11 @@ add_hook('InvoicePaid', 1, function ($vars) {
  * the mapped pack immediately with the activation idempotency key
  * (`whmcs-ha<id>-act`) — exactly once per instance, platform-deduped, so
  * repeat activations can't double-grant. Instances WITH an invoice line are
- * left strictly to the payment path. The daily sweep re-covers this hook (same
- * key) if the API blipped at activation time.
+ * left strictly to the payment path — except a line on a settled invoice of
+ * 0.00 (WHMCS 9 writes one for an order that costs nothing): no payment ever
+ * arrives for it, so it is granted here with the payment path's own key
+ * (`whmcs-inv<invoice>-ha<id>`). The daily sweep re-covers this hook (same
+ * keys) if the API blipped at activation time.
  *
  * @param array $vars { id: int (tblhostingaddons.id), ... }
  */
@@ -143,12 +146,20 @@ add_hook('AddonActivated', 1, function ($vars) {
         if (!$ha || !isset($map[(int) $ha->addonid])) {
             return; // not a mapped pack
         }
-        $hasInvoiceLine = Capsule::table('tblinvoiceitems')
-            ->where('type', 'Addon')
-            ->where('relid', $haId)
-            ->exists();
-        if ($hasInvoiceLine) {
-            return; // the payment path owns invoiced packs
+        $lines = Capsule::table('tblinvoiceitems as ii')
+            ->join('tblinvoices as i', 'i.id', '=', 'ii.invoiceid')
+            ->where('ii.type', 'Addon')
+            ->where('ii.relid', $haId)
+            ->get(['ii.invoiceid', 'i.status', 'i.total']);
+        if (count($lines) > 0) {
+            // The payment path owns invoiced packs. A settled invoice of 0.00
+            // never sees a payment, so its pack is granted on activation.
+            foreach ($lines as $line) {
+                if ((string) $line->status === 'Paid' && (float) $line->total <= 0.0) {
+                    Helpers::grantOneCreditPack((int) $line->invoiceid, $haId, $map);
+                }
+            }
+            return;
         }
         Helpers::grantOneCreditPack(0, $haId, $map);
     } catch (\Throwable $e) {

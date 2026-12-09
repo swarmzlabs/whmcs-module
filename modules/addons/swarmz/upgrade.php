@@ -25,17 +25,28 @@
  *      If `CreateSsoToken` is unavailable/refused we 302 to the service's
  *      client-area page instead — WHMCS prompts for login and continues.
  *
- * Security posture: this file never receives, stores or returns WHMCS
- * credentials. The only thing a leaked intent can yield is an SSO for the
- * service it was minted for, and only once, within two minutes, via an API
- * exchange bound to this install's own key. The SSO token itself is WHMCS's
- * own one-minute, single-use token.
+ * This file never receives, stores or returns WHMCS credentials. An intent
+ * works once, within two minutes, for the service it was minted for, via an
+ * API exchange bound to this install's own key. The sign-on token is WHMCS's
+ * own one-minute, single-use token, and it is only requested for a browser
+ * that has no WHMCS session, on an account with a single login — in every
+ * other case the visitor is sent on as whoever they already are (or to
+ * WHMCS's own login).
  *
  * @copyright Swarmz Labs Ltd.
  * @license MIT
  */
 
 use WHMCS\Database\Capsule;
+
+// This script answers only from its installed location
+// (modules/addons/swarmz/). A copy of it in any other folder — a backup, or
+// a previous version set aside during an update — answers 404.
+if (strtolower(basename(__DIR__)) !== 'swarmz' || strtolower(basename(dirname(__DIR__))) !== 'addons'
+    || !is_file(__DIR__ . '/../../../init.php')) {
+    http_response_code(404);
+    exit;
+}
 
 require __DIR__ . '/../../../init.php';
 
@@ -118,7 +129,7 @@ try {
     $systemUrl = isset($GLOBALS['CONFIG']['SystemURL']) ? rtrim((string) $GLOBALS['CONFIG']['SystemURL'], '/') : '';
 }
 $abs = static function (string $path) use ($systemUrl): string {
-    return (preg_match('#^https?://#i', $systemUrl) ? $systemUrl . '/' : '') . $path;
+    return (preg_match('#^https?://#i', $systemUrl) ? $systemUrl . '/' : '../../../') . $path;
 };
 
 // 3) Single sign-on straight onto the upgrade flow (WHMCS 7.10+). Relative
@@ -140,7 +151,27 @@ if ($target !== null) {
         . '&billingcycle=' . rawurlencode((string) $target['billingcycle']);
 }
 $redirect = '';
+// This link never changes who a browser is signed in as:
+//  - already signed in to this account → straight to the upgrade page, as
+//    the person they are (WHMCS applies that user's own permissions);
+//  - signed in to a different account → the plain service link below, and
+//    WHMCS decides what that account may see;
+//  - not signed in, and the account has more than one user → the plain
+//    service link: WHMCS asks them to sign in as themselves.
+// Only a browser with no WHMCS login of any kind (client, user or admin),
+// for an account with a single login, is signed in from here.
+$sessionClientId = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
+if ($sessionClientId > 0 && $sessionClientId === $clientId) {
+    header('Location: ' . $abs($upgradePath), true, 302);
+    exit;
+}
+$signIn = $sessionClientId === 0
+    && \WHMCS\Module\Server\Swarmz\Helpers::browserHasNoLogin()
+    && !\WHMCS\Module\Server\Swarmz\Helpers::clientHasSeveralUsers($clientId);
 try {
+    if (!$signIn) {
+        throw new \RuntimeException('no sign-in from this link for this session');
+    }
     $sso = localAPI('CreateSsoToken', [
         'client_id'         => $clientId,
         'destination'       => 'sso:custom_redirect',

@@ -52,6 +52,7 @@ class ExpressSignup
         'express_disabled'    => 403,
         'empty_prompt'        => 422,
         'unknown_product'     => 422,
+        'checkout_required'   => 422,
         'invalid_email'       => 422,
         'weak_password'       => 422,
         'tos_required'        => 422,
@@ -109,6 +110,11 @@ class ExpressSignup
         if (!$serverHelpersAvailable || !\WHMCS\Module\Server\Swarmz\Helpers::expressSignupEnabled()) {
             return self::fail('express_disabled');
         }
+        // WHMCS's own "Allow Client Registration" switch applies here too: a
+        // store that takes no new sign-ups takes none through this endpoint.
+        if (!self::clientRegistrationAllowed()) {
+            return self::fail('express_disabled');
+        }
 
         // b. Validate.
         $prompt = isset($input['prompt']) && is_string($input['prompt']) ? trim($input['prompt']) : '';
@@ -117,8 +123,16 @@ class ExpressSignup
         }
 
         $pid = isset($input['pid']) && is_numeric($input['pid']) ? (int) $input['pid'] : 0;
-        if ($pid <= 0 || !PromptBox::isSwarmzProduct($pid)) {
+        if ($pid <= 0 || !PromptBox::isSwarmzProduct($pid) || !self::isOrderableProduct($pid)) {
             return self::fail('unknown_product');
+        }
+        // This flow accepts and provisions the order with no payment step, so
+        // it only ever runs for a product that costs nothing and that the
+        // store chose for it. Every other product goes through the normal
+        // checkout — the widget hands the visitor over to the cart on this
+        // answer.
+        if (!self::isExpressProduct($pid)) {
+            return self::fail('checkout_required');
         }
 
         $email = isset($input['email']) && is_string($input['email']) ? trim($input['email']) : '';
@@ -156,20 +170,23 @@ class ExpressSignup
         // signup, so counting those would let an attacker loop a known email
         // (which 409s before any intent is written) past the ceiling forever.
         // Record this attempt up front, before the duplicate-email API call it
-        // is meant to throttle. The returned row id is this request's
-        // diagnostics handle: every exit from here on attaches its outcome to
-        // it (finishAttempt()) so a host can see WHY a signup failed even
-        // though logModuleCall never fires from this public, unauthenticated
-        // endpoint.
+        // is meant to throttle, and count AFTER recording: requests arriving
+        // at the same moment each see the others' rows, so a burst cannot
+        // slip past the ceiling together. The returned row id is this
+        // request's diagnostics handle: every exit from here on attaches its
+        // outcome to it (finishAttempt()) so a host can see WHY a signup
+        // failed even though logModuleCall never fires from this public,
+        // unauthenticated endpoint.
+        $attemptId = PromptBox::recordExpressAttempt($ip);
         try {
             $recent = PromptBox::countExpressAttempts($ip, 3600);
         } catch (\Throwable $e) {
             return self::fail('storage_unavailable');
         }
-        if ($recent >= PromptBox::EXPRESS_RATE_LIMIT_PER_HOUR) {
-            return self::fail('rate_limited');
+        if ($attemptId <= 0 || $recent > PromptBox::EXPRESS_RATE_LIMIT_PER_HOUR) {
+            PromptBox::finishExpressAttempt($attemptId, 'rate_limited');
+            return self::fail($attemptId <= 0 ? 'storage_unavailable' : 'rate_limited');
         }
-        $attemptId = PromptBox::recordExpressAttempt($ip);
 
         try {
             // d. Duplicate email — we deliberately do NOT auto-login an
@@ -232,8 +249,8 @@ class ExpressSignup
                 // fall through with $token === null
             }
 
-            // g. Place the order. Free products complete with nothing to
-            // pay; everything else is billed monthly from the next cycle.
+            // g. Place the order. Only a free product gets this far (see
+            // the checks at the top), so it completes with nothing to pay.
             // AddOrder requires a real gateway even for a $0 order, and this
             // endpoint has no existing service to inherit one from — so a
             // store with no active gateway can't complete express signup.
@@ -279,6 +296,21 @@ class ExpressSignup
                     self::finishAttempt($attemptId, $email, 'addorder_failed');
                     return self::fail('order_failed');
                 }
+            }
+
+            // A free product's order comes to nothing. If this one carries
+            // a charge after all (a priced option, a fee another module
+            // added), nothing is set up here: the order is cancelled and the
+            // visitor finishes in the cart.
+            if (self::orderIsCharged($orderResp, $orderId)) {
+                try {
+                    $cancelResp = $ctx['localApi']('CancelOrder', ['orderid' => $orderId, 'noemail' => true]);
+                    self::log('ExpressSignup.ChargedOrderCancelled', ['orderid' => $orderId], is_array($cancelResp) ? $cancelResp : []);
+                } catch (\Throwable $e) {
+                    self::log('ExpressSignup.ChargedOrderCancelled', ['orderid' => $orderId], ['error' => $e->getMessage()]);
+                }
+                self::finishAttempt($attemptId, $email, 'checkout_required');
+                return self::fail('checkout_required');
             }
 
             // h. Resolve the service id the order provisions. AddOrder's
@@ -515,7 +547,7 @@ class ExpressSignup
             }
             $paytype = strtolower(trim((string) ($row->paytype ?? '')));
             if ($paytype === 'free') {
-                return true;
+                return !self::hasPricedOptions($pid);
             }
             if ($paytype !== 'recurring') {
                 return false;
@@ -541,7 +573,175 @@ class ExpressSignup
             // -1 = cycle disabled; anything above 0.00 is a charge.
             $monthly = (float) $pricing->monthly;
             $setup = isset($pricing->msetupfee) && is_numeric($pricing->msetupfee) ? (float) $pricing->msetupfee : 0.0;
-            return $monthly == 0.0 && $setup <= 0.0;
+            return $monthly == 0.0 && $setup <= 0.0 && !self::hasPricedOptions($pid);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * True when a configurable option attached to product $pid carries a
+     * price in any currency or cycle: an order for the product can then
+     * come to more than zero whatever its own price says. A failed read
+     * answers true.
+     */
+    public static function hasPricedOptions(int $pid): bool
+    {
+        try {
+            $gids = [];
+            foreach (Capsule::table('tblproductconfiglinks')->where('pid', $pid)->get() as $link) {
+                $gids[] = (int) $link->gid;
+            }
+            if (empty($gids)) {
+                return false;
+            }
+            $optionIds = [];
+            foreach (Capsule::table('tblproductconfigoptions')->whereIn('gid', $gids)->get() as $option) {
+                $optionIds[] = (int) $option->id;
+            }
+            if (empty($optionIds)) {
+                return false;
+            }
+            $subIds = [];
+            foreach (Capsule::table('tblproductconfigoptionssub')->whereIn('configid', $optionIds)->get() as $sub) {
+                $subIds[] = (int) $sub->id;
+            }
+            if (empty($subIds)) {
+                return false;
+            }
+            $columns = ['msetupfee', 'qsetupfee', 'ssetupfee', 'asetupfee', 'bsetupfee', 'tsetupfee',
+                'monthly', 'quarterly', 'semiannually', 'annually', 'biennially', 'triennially'];
+            foreach (Capsule::table('tblpricing')->where('type', 'configoptions')->whereIn('relid', $subIds)->get() as $price) {
+                foreach ($columns as $column) {
+                    if (isset($price->$column) && is_numeric($price->$column) && (float) $price->$column > 0.0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    /**
+     * True when the order just placed carries a charge: its amount is above
+     * zero, or it has an invoice with a total above zero. Asked right after
+     * AddOrder for a product that was free on paper, before anything is
+     * accepted or set up.
+     *
+     * @param array $orderResp AddOrder's answer (may be empty when the order
+     *                         was recovered from the database).
+     */
+    public static function orderIsCharged(array $orderResp, int $orderId): bool
+    {
+        $invoiceId = (int) ($orderResp['invoiceid'] ?? 0);
+        try {
+            $order = $orderId > 0 ? Capsule::table('tblorders')->where('id', $orderId)->first() : null;
+            if ($order) {
+                if (isset($order->amount) && is_numeric($order->amount) && (float) $order->amount > 0.0) {
+                    return true;
+                }
+                if ($invoiceId <= 0) {
+                    $invoiceId = (int) ($order->invoiceid ?? 0);
+                }
+            }
+            if ($invoiceId > 0) {
+                $invoice = Capsule::table('tblinvoices')->where('id', $invoiceId)->first();
+                // An invoice that cannot be read counts as a charge.
+                return !$invoice || !isset($invoice->total) || !is_numeric($invoice->total) || (float) $invoice->total > 0.0;
+            }
+            return false;
+        } catch (\Throwable $e) {
+            return $invoiceId > 0;
+        }
+    }
+
+    /**
+     * True when $pid can be ordered right now: the product exists, is not
+     * retired, and — with stock control on — has stock left. Any read failure
+     * answers false.
+     */
+    public static function isOrderableProduct(int $pid): bool
+    {
+        if ($pid <= 0) {
+            return false;
+        }
+        try {
+            $row = Capsule::table('tblproducts')->where('id', $pid)->first();
+            if (!$row) {
+                return false;
+            }
+            if ((int) ($row->retired ?? 0) === 1) {
+                return false;
+            }
+            $stockOn = $row->stockcontrol ?? '';
+            $stockOn = $stockOn === 'on' || $stockOn === true || (is_numeric($stockOn) && (int) $stockOn === 1);
+            return !($stockOn && (int) ($row->qty ?? 0) <= 0);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * True when the on-the-spot sign-up may set up $pid: the product costs
+     * nothing, and the store chose it under Reseller Console → Prompt Box →
+     * "Plans that skip the cart and checkout". A store that has never saved
+     * that choice has every free product chosen. A product with a price is
+     * never one, whatever the saved choice says.
+     */
+    public static function isExpressProduct(int $pid): bool
+    {
+        if ($pid <= 0 || !self::isFreeProduct($pid)) {
+            return false;
+        }
+        if (!class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')) {
+            return false;
+        }
+        $choice = \WHMCS\Module\Server\Swarmz\Helpers::expressProductChoice();
+        return $choice === null || in_array($pid, $choice, true);
+    }
+
+    /**
+     * The swarmz products the on-the-spot signup can complete: free, chosen
+     * by the store for it, and orderable. The widget script carries this
+     * list so every other plan goes straight to the cart instead of asking
+     * for an email and password first. Never throws.
+     *
+     * @return int[]
+     */
+    public static function expressProductIds(): array
+    {
+        $out = [];
+        try {
+            $rows = Capsule::table('tblproducts')->where('servertype', 'swarmz')->get(['id']);
+            foreach ($rows as $r) {
+                $pid = (int) $r->id;
+                if (self::isOrderableProduct($pid) && self::isExpressProduct($pid)) {
+                    $out[] = $pid;
+                }
+            }
+        } catch (\Throwable $e) {
+            return [];
+        }
+        return $out;
+    }
+
+    /**
+     * WHMCS's "Allow Client Registration" setting (General Settings → Other).
+     * Only an explicit "off" closes the endpoint: a missing row (the setting
+     * is absent on some versions) leaves it to the module's own switch. A
+     * setting that cannot be read closes it.
+     */
+    public static function clientRegistrationAllowed(): bool
+    {
+        try {
+            $row = Capsule::table('tblconfiguration')->where('setting', 'AllowClientRegister')->first(['value']);
+            if (!$row) {
+                return true;
+            }
+            $v = strtolower(trim((string) ($row->value ?? '')));
+            return !in_array($v, ['', '0', 'off', 'no', 'false'], true);
         } catch (\Throwable $e) {
             return false;
         }

@@ -602,6 +602,39 @@ class Helpers
     }
 
     /**
+     * The products the store chose for the on-the-spot sign-up (Reseller
+     * Console → Prompt Box → "Plans that skip the cart and checkout"), as
+     * product ids. Null when no choice has ever been saved: every free
+     * product then qualifies, as it did before the choice existed. A saved
+     * choice that names no product means none, and so does one that cannot
+     * be read.
+     *
+     * @return int[]|null
+     */
+    public static function expressProductChoice(): ?array
+    {
+        try {
+            $row = Capsule::table('tbladdonmodules')
+                ->where('module', self::ADDON_MODULE)
+                ->where('setting', 'Express Products')
+                ->first(['value']);
+        } catch (\Throwable $e) {
+            return [];
+        }
+        if (!$row) {
+            return null;
+        }
+        $out = [];
+        foreach (explode(',', (string) ($row->value ?? '')) as $part) {
+            $n = filter_var(trim($part), FILTER_VALIDATE_INT);
+            if ($n !== false && (int) $n > 0) {
+                $out[(int) $n] = (int) $n;
+            }
+        }
+        return array_values($out);
+    }
+
+    /**
      * Optional Terms of Service URL shown (and required, via a checkbox) on
      * the express-signup step. '' when unset or when the stored value isn't a
      * usable http(s) URL — never a source of an unexpected redirect or markup
@@ -632,15 +665,15 @@ class Helpers
     }
 
     /**
-     * Valid "Existing Customer Workspace" policies (v1.26.0) — how a signed-in
-     * customer's storefront prompt picks the workspace it builds in. First
-     * entry is the default.
+     * Valid "Existing Customer Workspace" policies (v1.26.0) — which
+     * workspace a signed-in customer's storefront prompt is offered first on
+     * the confirmation page. First entry is the default.
      *
      *   recent  the workspace most recently opened in the editor (per the
      *           mod_swarmz_launches table); never-launched ones sort last.
      *   newest  the most recently registered active service.
      *   oldest  the longest-standing active service.
-     *   ask     show the customer a chooser page instead of deciding.
+     *   ask     no pick: the confirmation page lists them, recent first.
      */
     const EXISTING_CUSTOMER_POLICIES = ['recent', 'newest', 'oldest', 'ask'];
 
@@ -1152,6 +1185,10 @@ class Helpers
     /**
      * Ensure a "hidden" product custom field exists on this product.
      * Returns the field id.
+     *
+     * The module's fields hold the workspace id and its links, so they are
+     * always admin-only: a field that was created by hand and left visible to
+     * customers is switched to admin-only and taken off the order form.
      */
     public static function ensureProductCustomField(int $productId, string $fieldName): int
     {
@@ -1159,9 +1196,17 @@ class Helpers
             ->where('type', 'product')
             ->where('relid', $productId)
             ->where('fieldname', $fieldName)
-            ->first(['id']);
+            ->first(['id', 'adminonly', 'showorder']);
 
         if ($existing) {
+            if ((string) ($existing->adminonly ?? '') !== 'on' || (string) ($existing->showorder ?? '') !== '') {
+                try {
+                    Capsule::table('tblcustomfields')->where('id', (int) $existing->id)
+                        ->update(['adminonly' => 'on', 'showorder' => '']);
+                } catch (\Throwable $e) {
+                    // best-effort — the field stays usable either way
+                }
+            }
             return (int) $existing->id;
         }
 
@@ -1460,7 +1505,7 @@ class Helpers
      * checkbox) and not `retired`. `showorder` ("Show on Order Form") only
      * affects the initial checkout flow and is deliberately NOT required here
      * — gating on it hid the buy link for every addon that wasn't offered at
-     * first order (found in BoostedHost testing, 2026-07-30). Columns are read
+     * first order. Columns are read
      * defensively for older schemas.
      */
     public static function creditPackStoreUrl(int $serviceId): string
@@ -1613,7 +1658,7 @@ class Helpers
         try {
             $ha = Capsule::table('tblhostingaddons')
                 ->where('id', $haId)
-                ->first(['id', 'addonid', 'hostingid']);
+                ->first(['id', 'addonid', 'hostingid', 'orderid']);
             if (!$ha) {
                 return;
             }
@@ -1624,6 +1669,21 @@ class Helpers
             }
             $packCode = is_array($entry) ? (string) ($entry['pack_code'] ?? '') : '';
             $serviceId = (int) $ha->hostingid;
+
+            // A pack the CUSTOMER ordered (it has an order id) for nothing —
+            // no invoice, or an invoice line of 0.00 — is a one-off per
+            // service: only the first instance of that addon on the service
+            // (the lowest id, whatever its status) grants. Instances an
+            // admin adds by hand (no order) keep granting once each, as
+            // before.
+            if ((int) ($ha->orderid ?? 0) > 0
+                && ($invoiceId <= 0 || self::invoiceLineIsFree($invoiceId, $haId))
+                && !self::isFirstPackInstance($serviceId, (int) $ha->addonid, $haId)) {
+                self::creditPackLog('CreditPack.Skipped', [
+                    'hostingaddon' => $haId, 'serviceid' => $serviceId,
+                ], ['note' => 'this pack was already added to the service once']);
+                return;
+            }
             $tenantId = self::getTenantId($serviceId);
             if ($tenantId === null || $tenantId === '') {
                 // Not provisioned yet — the CreateAccount catch-up / daily
@@ -1675,6 +1735,328 @@ class Helpers
         }
     }
 
+    /**
+     * True when $serviceId already carries an instance of addon $addonId —
+     * other than $exceptHaId. Instances marked Fraud never count; Pending
+     * ones count only with $includePending (the order button), not for the
+     * grant itself, where the first instance to activate is the one that
+     * grants. Used to keep a pack that costs nothing to one per service. A
+     * read failure answers true, so nothing is given away on a doubt.
+     */
+    public static function freePackClaimed(int $serviceId, int $addonId, int $exceptHaId = 0, bool $includePending = false): bool
+    {
+        if ($serviceId <= 0 || $addonId <= 0) {
+            return false;
+        }
+        try {
+            $q = Capsule::table('tblhostingaddons')
+                ->where('hostingid', $serviceId)
+                ->where('addonid', $addonId)
+                ->whereNotIn('status', $includePending ? ['Fraud'] : ['Pending', 'Fraud']);
+            if ($exceptHaId > 0) {
+                $q->where('id', '<>', $exceptHaId);
+            }
+            return $q->exists();
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    /**
+     * Whether the person signed in right now may do $permission on the
+     * client account in this session (WHMCS 8 Users & Accounts: a client
+     * account can have several users, each with its own permissions —
+     * 'productsso' to sign in to a product, 'orders' to place an order).
+     * The account owner may always; another user only with that permission.
+     * Where WHMCS does not say which user is signed in, an account with a
+     * single login is that login's (WHMCS versions without separate users
+     * always are); an account with several users is refused.
+     */
+    public static function sessionUserMay(string $permission): bool
+    {
+        $user = null;
+        $client = null;
+        try {
+            if (class_exists('\\WHMCS\\Authentication\\CurrentUser')) {
+                $current = new \WHMCS\Authentication\CurrentUser();
+                $user = $current->user();
+                $client = $current->client();
+            }
+        } catch (\Throwable $e) {
+            $user = null;
+            $client = null;
+        }
+        if (!$user || !$client) {
+            $clientId = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
+            return $clientId > 0 && !self::clientHasSeveralUsers($clientId);
+        }
+        try {
+            if (method_exists($client, 'authedUserIsOwner') && $client->authedUserIsOwner()) {
+                return true;
+            }
+            $owner = method_exists($client, 'owner') ? $client->owner() : null;
+            if ($owner && (int) $owner->id === (int) $user->id) {
+                return true;
+            }
+        } catch (\Throwable $e) {
+            // the account's user table below answers instead
+        }
+        return self::userMayOnClient((int) $user->id, (int) $client->id, $permission);
+    }
+
+    /**
+     * Whether user $userId may do $permission on client account $clientId.
+     * Read from the account's own user table (tblusers_clients: one row per
+     * user of the account, with the owner flag and that user's permission
+     * list), then — if that row cannot be read — from WHMCS's
+     * GetUserPermissions API. The owner may always. A user who is not
+     * linked to the account, or whose permissions cannot be read either
+     * way, may not.
+     */
+    public static function userMayOnClient(int $userId, int $clientId, string $permission): bool
+    {
+        $permission = strtolower(trim($permission));
+        if ($userId <= 0 || $clientId <= 0 || $permission === '') {
+            return false;
+        }
+        try {
+            $row = Capsule::table('tblusers_clients')
+                ->where('auth_user_id', $userId)
+                ->where('client_id', $clientId)
+                ->first();
+            if ($row) {
+                if ((int) ($row->owner ?? 0) === 1) {
+                    return true;
+                }
+                return in_array($permission, self::permissionList($row->permissions ?? ''), true);
+            }
+        } catch (\Throwable $e) {
+            // fall through to the API
+        }
+        try {
+            if (function_exists('localAPI')) {
+                $resp = localAPI('GetUserPermissions', ['user_id' => $userId, 'client_id' => $clientId]);
+                if (is_array($resp) && ($resp['result'] ?? '') === 'success') {
+                    return in_array($permission, self::permissionList($resp['permissions'] ?? []), true);
+                }
+            }
+        } catch (\Throwable $e) {
+            // refused below
+        }
+        return false;
+    }
+
+    /**
+     * A permission list as WHMCS stores or returns it — a comma-separated
+     * string, a JSON array, or a (nested) array — as lower-case names.
+     *
+     * @param mixed $raw
+     * @return string[]
+     */
+    public static function permissionList($raw): array
+    {
+        if (is_string($raw)) {
+            $trimmed = trim($raw);
+            if ($trimmed !== '' && ($trimmed[0] === '[' || $trimmed[0] === '{')) {
+                $decoded = json_decode($trimmed, true);
+                if (is_array($decoded)) {
+                    $raw = $decoded;
+                }
+            }
+        }
+        $out = [];
+        $walk = static function ($v) use (&$walk, &$out): void {
+            if (is_array($v)) {
+                foreach ($v as $item) {
+                    $walk($item);
+                }
+            } elseif (is_string($v)) {
+                foreach (explode(',', $v) as $p) {
+                    $p = strtolower(trim($p));
+                    if ($p !== '') {
+                        $out[] = $p;
+                    }
+                }
+            }
+        };
+        $walk($raw);
+        return array_values(array_unique($out));
+    }
+
+    /**
+     * True when more than one user can sign in to client account $clientId
+     * (WHMCS 8 Users & Accounts). WHMCS versions without separate users have
+     * one login per account. A lookup that fails answers true, and so does a
+     * WHMCS that has separate users but not the table this reads.
+     */
+    public static function clientHasSeveralUsers(int $clientId): bool
+    {
+        if ($clientId <= 0) {
+            return true;
+        }
+        try {
+            if (!Capsule::schema()->hasTable('tblusers_clients')) {
+                return class_exists('\\WHMCS\\Authentication\\CurrentUser');
+            }
+            return Capsule::table('tblusers_clients')->where('client_id', $clientId)->count() > 1;
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    /**
+     * True when this browser has no WHMCS login of any kind: no client
+     * account, no user, no admin. A doubt answers false.
+     */
+    public static function browserHasNoLogin(): bool
+    {
+        if (!empty($_SESSION['uid']) || !empty($_SESSION['adminid'])) {
+            return false;
+        }
+        try {
+            if (class_exists('\\WHMCS\\Authentication\\CurrentUser')) {
+                $current = new \WHMCS\Authentication\CurrentUser();
+                if ($current->user() || $current->client()) {
+                    return false;
+                }
+                if (method_exists($current, 'admin') && $current->admin()) {
+                    return false;
+                }
+            }
+        } catch (\Throwable $e) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Take the database's named lock for $name (waits up to $waitSeconds).
+     * It is released by releaseLock(), or when the request ends. False when
+     * it is held elsewhere or cannot be asked for.
+     */
+    public static function acquireLock(string $name, int $waitSeconds = 10): bool
+    {
+        try {
+            $row = Capsule::connection()->selectOne('SELECT GET_LOCK(?, ?) AS l', [self::lockName($name), $waitSeconds]);
+            return $row && (int) ($row->l ?? 0) === 1;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public static function releaseLock(string $name): void
+    {
+        try {
+            Capsule::connection()->selectOne('SELECT RELEASE_LOCK(?) AS l', [self::lockName($name)]);
+        } catch (\Throwable $e) {
+            // it ends with the request
+        }
+    }
+
+    /**
+     * "swz_<database>_<name>": named locks are shared by every database on
+     * the server, so the name carries this install's own.
+     */
+    private static function lockName(string $name): string
+    {
+        $db = '';
+        try {
+            $conn = Capsule::connection();
+            if (method_exists($conn, 'getDatabaseName')) {
+                $db = (string) $conn->getDatabaseName();
+            }
+        } catch (\Throwable $e) {
+            $db = '';
+        }
+        return substr('swz_' . ($db !== '' ? substr(md5($db), 0, 8) . '_' : '') . $name, 0, 64);
+    }
+
+    /**
+     * True when hosting-addon $haId is the first instance of addon $addonId
+     * on service $serviceId: no other instance there has a lower id
+     * (instances marked Fraud never count). The same answer for every
+     * request, in whatever order instances are paid or activated. A read
+     * failure answers false.
+     */
+    public static function isFirstPackInstance(int $serviceId, int $addonId, int $haId): bool
+    {
+        if ($serviceId <= 0 || $addonId <= 0 || $haId <= 0) {
+            return false;
+        }
+        try {
+            return !Capsule::table('tblhostingaddons')
+                ->where('hostingid', $serviceId)
+                ->where('addonid', $addonId)
+                ->where('id', '<', $haId)
+                ->whereNotIn('status', ['Fraud'])
+                ->exists();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * True when hosting-addon $haId's line on invoice $invoiceId comes to
+     * nothing. A line that cannot be read answers true.
+     */
+    /**
+     * True when invoice $invoiceId asks for nothing: its total is 0.00.
+     * WHMCS 9 writes such an invoice for an order that costs nothing and
+     * settles it at once, without a payment. A read failure answers false,
+     * so the customer is shown the invoice.
+     */
+    public static function invoiceHasNothingToPay(int $invoiceId): bool
+    {
+        if ($invoiceId <= 0) {
+            return false;
+        }
+        try {
+            $row = Capsule::table('tblinvoices')->where('id', $invoiceId)->first(['total']);
+            return $row !== null && (float) ($row->total ?? 0) <= 0.0;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    public static function invoiceLineIsFree(int $invoiceId, int $haId): bool
+    {
+        try {
+            $lines = Capsule::table('tblinvoiceitems')
+                ->where('invoiceid', $invoiceId)
+                ->where('type', 'Addon')
+                ->where('relid', $haId)
+                ->get(['amount']);
+            $total = 0.0;
+            $n = 0;
+            foreach ($lines as $line) {
+                $total += (float) ($line->amount ?? 0);
+                $n++;
+            }
+            return $n === 0 || $total <= 0.0;
+        } catch (\Throwable $e) {
+            return true;
+        }
+    }
+
+    /**
+     * The session's form token for a hidden "token" field ('' when WHMCS
+     * gives none): what check_token() compares a posted form against.
+     */
+    public static function formToken(): string
+    {
+        try {
+            if (function_exists('generate_token')) {
+                $t = generate_token('plain');
+                if (is_string($t) && preg_match('/^[A-Za-z0-9]{16,128}$/', $t)) {
+                    return $t;
+                }
+            }
+        } catch (\Throwable $e) {
+            // none
+        }
+        return '';
+    }
+
     /** Module-log wrapper for pack grants. */
     private static function creditPackLog(string $action, $request, $response): void
     {
@@ -1682,10 +2064,23 @@ class Helpers
     }
 
     /**
-     * The one Module Log writer every module file goes through: masks every
-     * API key handled in this process (Api::redactions()) before WHMCS stores
-     * the request/response in tblmodulelog. Never throws — logging must not
-     * break a hook, cron pass or page.
+     * Field names whose values are left out of the Module Log wherever they
+     * appear in a logged request or response: sign-in links and tokens (they
+     * work like a password until they are used or expire), passwords, and
+     * the customer's own prompt text.
+     */
+    private const LOG_OMIT_KEYS = [
+        'redirectto', 'redirect', 'redirect_url', 'sso_url', 'login_url',
+        'access_token', 'token', 'password', 'password2', 'serverpassword',
+        'serveraccesshash', 'initial_prompt', 'prompt',
+    ];
+
+    /**
+     * The one Module Log writer every module file goes through: leaves out
+     * the LOG_OMIT_KEYS fields and masks every API key handled in this
+     * process (Api::redactions()) before WHMCS stores the request/response in
+     * tblmodulelog. Never throws — logging must not break a hook, cron pass
+     * or page.
      *
      * @param string $action
      * @param mixed  $request
@@ -1697,10 +2092,37 @@ class Helpers
             return; // Loaded outside WHMCS (CLI tests).
         }
         try {
+            $request = self::scrubForLog($request);
+            $response = self::scrubForLog($response);
             logModuleCall('swarmz', $action, $request, $response, $response, Api::redactions());
         } catch (\Throwable $e) {
             // never break the caller over logging
         }
+    }
+
+    /**
+     * A copy of $value with every LOG_OMIT_KEYS field replaced by a
+     * placeholder, at any depth. Anything that is not an array is returned
+     * unchanged.
+     *
+     * @param mixed $value
+     * @return mixed
+     */
+    public static function scrubForLog($value, int $depth = 0)
+    {
+        if (!is_array($value) || $depth > 8) {
+            return $value;
+        }
+        $out = [];
+        foreach ($value as $k => $v) {
+            if (is_string($k) && in_array(strtolower($k), self::LOG_OMIT_KEYS, true)
+                && $v !== null && $v !== '' && !is_bool($v)) {
+                $out[$k] = '[omitted]';
+                continue;
+            }
+            $out[$k] = self::scrubForLog($v, $depth + 1);
+        }
+        return $out;
     }
 
     /**

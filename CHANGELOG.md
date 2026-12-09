@@ -5,15 +5,118 @@ All notable changes to this WHMCS module are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.28.0] - 2026-12-09
 
 ### Changed
-- **One Module Log writer.** Every log line goes through a single writer that
-  masks the API key in full (and the meter cron secret); error entries carry
-  the service, product and server ids.
+- **On-the-spot sign-up is for the free plans you choose.** Frictionless
+  onboarding lets a visitor skip the cart and checkout on the plans ticked
+  under Reseller Console → Prompt Box → *Plans that skip the cart and
+  checkout*. A plan can be ticked when the whole order comes to nothing: the
+  product is free (price 0.00, no setup fee, no configurable option with a
+  price); it is offered while it is on sale and in stock. A store that had
+  the switch on before this version keeps every free plan ticked until it
+  saves its own choice. For any other plan the widget takes the visitor to
+  the cart, exactly as it does with the switch off, and shows the "Already
+  have an account? Log in" link under the box; a headless integration gets
+  `checkout_required` from `SwarmzPromptBox.submit()` and sends the visitor
+  to the cart itself. The form also follows WHMCS's own **Allow Client
+  Registration** setting.
+- **Returning customers confirm their prompt with one click.** After login
+  the customer lands on a small page that shows the prompt in full and the
+  workspaces they own; "Build it here" opens the workspace it is on. The
+  **Existing Customer Workspace** setting decides which workspace is listed
+  first; its fourth option is now called *No preference*. A free **Starter
+  Product** is offered on the same page as "Start a new workspace" — up to
+  three per account per day; beyond that, and when the product is sold out
+  or retired, the customer finishes in the cart. The new workspace is set
+  up in the same request, also where WHMCS sets the product up at order. A
+  customer who is already logged in when they use the widget's log-in link
+  arrives on the same page with their prompt.
+- **The widget hands the prompt over itself.** The address the widget sends
+  a visitor to is the module's own (`promptbox.php?a=go`): it keeps the
+  prompt for the visitor's session and forwards to the cart or to the login
+  page, so the prompt arrives whatever redirects WHMCS runs on the way
+  (WHMCS 9.1 forwards a cart link through its store page first). A prompt
+  that came in with a plan belongs to the cart: a logged-in customer who
+  opens another page keeps the cart as it is.
+- **The cart shows the prompt.** Whenever the cart holds a Swarmz product and
+  carries a prompt, the view-cart and checkout pages show it in full, with a
+  *Remove this prompt* link. An order carries a prompt once one of those
+  pages has shown it.
+- **Account users follow their WHMCS permissions.** A user of a client
+  account who is not its owner needs *Perform Single Sign-On* to open the
+  editor, *Place New Orders/Upgrades/Cancellations* to order a credit pack
+  or a starter workspace, and *View Products & Services* to see the
+  workspace list — the same rules WHMCS applies to its own pages.
+- **The upgrade link keeps the browser's WHMCS login.** A customer who picks
+  a plan inside the editor lands on WHMCS's upgrade page as whoever they are
+  signed in as. A browser with no WHMCS login of any kind is signed in from
+  the link when the account has a single login; otherwise WHMCS asks for
+  the login first.
+- **Credit packs.** A pack is ordered with a form post that carries the
+  client area's form token, on an active service. A pack that costs nothing
+  is granted once per service — to the first instance of it there — whether
+  WHMCS raises no invoice for it or one of 0.00 (WHMCS 9); either way it is
+  added and granted at the click, and the customer returns to the service
+  page.
+- **One Module Log writer.** Every log line goes through a single writer
+  that masks the API key in full (and the meter cron secret). Sign-in links,
+  tokens, passwords and prompt text are written as `[omitted]`; error entries
+  carry the service, product and server ids. `AdminSSO` entries name the
+  admin who opened the workspace.
 - **Base URLs are https.** A base URL (server Hostname or the console's API
   Base URL) that is not https is refused with a clear message; a bare server
   hostname is always https (a local development host excepted).
+- **The updater tidies up after itself.** The previous module copy it moves
+  aside during an update is removed once the swap is done — including copies
+  from earlier updates, on the next console load — and only while the module
+  itself is in place. Backup folders (`modules/.swarmz-backup-…`) get
+  web-server deny files, and only one update runs at a time. If a folder
+  cannot be removed because PHP does not own the files, the console names it
+  so you can delete it. Installing an update always reads the release from
+  GitHub at that moment and downloads this repository's release asset.
+- **Reseller Console forms carry WHMCS's admin form token themselves**, and
+  every console action checks it. "Open workspace" on the admin service tab
+  carries it too; opened any other way, it asks for one confirming click.
+- **Per-IP limits** use WHMCS's own address resolver (so the *Trusted
+  Proxies* setting applies) and count an IPv6 visitor by their /64 network.
+  An attempt is counted before it is processed.
+- **Customer-facing messages are plain.** When the editor or the usage
+  figures cannot be loaded, the customer sees a short message; the technical
+  detail is in the Module Log.
+- **Create on an ended workspace says so.** A workspace that was ended with
+  Terminate stays ended. *Create* on that service now reports it and leaves
+  the service as it is; a new order gives the customer a new workspace.
+- **"Open AI Editor" on the admin service page works without a server
+  record.** In a store that keeps its API key in the Reseller Console, the
+  button opens the console's confirmed sign-in for that service.
+- **Credit packs: a hand-typed amount holds at most 1,000,000 credits.**
+- **Clearer admin messages.** The admin sign-in says when a link was not
+  opened because it is not https, and a refused sign-in is written to the
+  Module Log (`AdminSSO.Refused`). The Updates page says when the installed
+  version is newer than the latest published release.
+- The module's public scripts (`promptbox.php`, `upgrade.php`) answer only
+  from `modules/addons/swarmz/` of a WHMCS install.
+- The Prompt Box takes its addresses from WHMCS's **System URL**; the console
+  says so when that setting is empty.
+- The tenant-id custom field is always admin-only. Dashboard and invoice
+  addresses become links only when they are https.
+
+### Notes
+- No database changes and no new settings. Existing settings keep their
+  stored values.
+- **Headless Prompt Box integrations:** handle the new `checkout_required`
+  answer from `SwarmzPromptBox.submit()` by sending the visitor to the cart
+  (the classic flow), if you offer plans with a price.
+- The cart's prompt block comes from WHMCS's cart output hooks
+  (`ShoppingCartViewCartOutput`, `ShoppingCartCheckoutOutput`), which the
+  stock order forms run and print. An order form that does not run them
+  places the order without the prompt; the customer is then asked where to
+  build it on their next client-area page.
+- If your web server does not read `.htaccess` files (nginx), make sure it
+  denies paths that start with a dot under `/modules/` — most stock
+  configurations already do.
+- New offline tests: `test/updater-sweep.php` and `test/function-names.php` (in CI).
 
 ## [1.27.0] - 2026-11-06
 

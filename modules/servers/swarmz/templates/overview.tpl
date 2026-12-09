@@ -430,7 +430,7 @@
         </div>
 
         {if isset($usage.errorMsg) && $usage.errorMsg}
-            <div class="alert alert-warning" style="margin-top:16px;">{$L.usage_error} {$usage.errorMsg|escape}</div>
+            <div class="alert alert-warning" style="margin-top:16px;">{$L.usage_error}</div>
         {/if}
 
         {if $supportUrl}
@@ -486,6 +486,7 @@
                        Step rewrites cart.php?a=add deep links to the generic
                        addons listing, so we never rely on those). *}
                     <form action="clientarea.php?action=productdetails" method="post" style="display:inline;margin:0;">
+                        {if $swzFormToken}<input type="hidden" name="token" value="{$swzFormToken}" />{elseif $token}<input type="hidden" name="token" value="{$token}" />{/if}
                         <input type="hidden" name="id" value="{$serviceId}" />
                         <input type="hidden" name="modop" value="custom" />
                         <input type="hidden" name="a" value="buypack" />

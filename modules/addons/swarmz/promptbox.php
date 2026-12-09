@@ -4,17 +4,26 @@
  *
  *   GET  ?a=js      → the embeddable widget script (host pastes ONE <script>
  *                     tag on any page: plain HTML, WordPress, any builder).
- *   POST ?a=intent  → stores a visitor's prompt as an intent, returns the
- *                     cart redirect carrying an opaque token.
+ *   POST ?a=intent  → stores a visitor's prompt as an intent, returns an
+ *                     address carrying an opaque token (?a=go below) that
+ *                     leads to the cart.
  *   POST ?a=express → "Frictionless onboarding" (opt-in, off by default):
  *                     creates the WHMCS client + a $0 order from just an
  *                     email + password and returns a redirect straight into
  *                     the builder. See lib/ExpressSignup.php.
  *   POST ?a=login   → (v1.26.0) a returning customer: stores the prompt as an
- *                     intent exactly like a=intent and returns the WHMCS
- *                     login URL carrying the token, so the prompt survives
- *                     the login and is routed into a workspace the customer
- *                     owns by the ClientAreaPage hook (lib/ExistingCustomer.php).
+ *                     intent exactly like a=intent and returns an address
+ *                     carrying the token (?a=go below), so the prompt
+ *                     survives the login and is routed into a workspace the
+ *                     customer owns by the ClientAreaPage hook
+ *                     (lib/ExistingCustomer.php).
+ *   GET  ?a=go      → where the addresses of a=intent and a=login lead. It
+ *                     keeps the token in the visitor's WHMCS session (as the
+ *                     ClientAreaPage hook does for ?swzp= on any page) and
+ *                     redirects within this WHMCS: with a product to the
+ *                     cart; without one, a browser already logged in to the
+ *                     client area goes there, everyone else to the login
+ *                     page.
  *
  * This file is the ONLY public surface of the prompt-box feature. It boots
  * WHMCS (for DB + SystemURL) but requires no authentication: the stored
@@ -32,6 +41,15 @@
 use WHMCS\Module\Addon\Swarmz\ExpressSignup;
 use WHMCS\Module\Addon\Swarmz\PromptBox;
 
+// This script answers only from its installed location
+// (modules/addons/swarmz/). A copy of it in any other folder — a backup, or
+// a previous version set aside during an update — answers 404.
+if (strtolower(basename(__DIR__)) !== 'swarmz' || strtolower(basename(dirname(__DIR__))) !== 'addons'
+    || !is_file(__DIR__ . '/../../../init.php')) {
+    http_response_code(404);
+    exit;
+}
+
 require __DIR__ . '/../../../init.php';
 require_once __DIR__ . '/lib/PromptBox.php';
 require_once __DIR__ . '/lib/ExpressSignup.php';
@@ -47,9 +65,37 @@ if (is_file($swarmzServerLib . '/Api.php')) {
     require_once $swarmzServerLib . '/Helpers.php';
 }
 
+// a=go — the address a=intent and a=login answer with. A browser navigates
+// here; it is the one action that touches the WHMCS session: it keeps the
+// prompt's token there — exactly what the ClientAreaPage hook does for
+// ?swzp= on any client-area page, done here because WHMCS can redirect a
+// cart or login link onwards before any page renders — and it looks whether
+// the browser is logged in to the client area, to pick the page of this
+// WHMCS to redirect to. It is answered before the cross-origin headers
+// below, so no other site's script can read it.
+if (isset($_GET['a']) && $_GET['a'] === 'go') {
+    $goToken = isset($_GET[PromptBox::CART_PARAM]) && is_string($_GET[PromptBox::CART_PARAM])
+        ? $_GET[PromptBox::CART_PARAM] : '';
+    $goPid = isset($_GET['pid']) && is_string($_GET['pid']) && ctype_digit($_GET['pid']) ? (int) $_GET['pid'] : 0;
+    $goLoggedIn = isset($_SESSION['uid']) && (int) $_SESSION['uid'] > 0;
+    if (preg_match('/^[a-f0-9]{32}$/', $goToken)) {
+        $_SESSION[PromptBox::SESSION_KEY] = $goToken;
+        // With a product the prompt belongs to the cart (PromptBox::ridesWithCart).
+        if ($goPid > 0) {
+            $_SESSION[PromptBox::SESSION_CART_KEY] = $goToken;
+        } else {
+            unset($_SESSION[PromptBox::SESSION_CART_KEY]);
+        }
+    }
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('X-Content-Type-Options: nosniff');
+    header('Location: ' . PromptBox::continueTarget($goToken, $goLoggedIn, $goPid), true, 302);
+    exit;
+}
+
 // CORS: the widget lives on the HOST'S marketing site (different origin from
-// WHMCS). The endpoint neither reads cookies nor returns anything private, so
-// a wildcard is appropriate here.
+// WHMCS). The actions below neither read cookies nor return anything private,
+// so a wildcard is appropriate here.
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type');
@@ -79,7 +125,7 @@ if ($action === 'intent' || $action === 'login') {
     }
     $prompt = isset($body['prompt']) && is_string($body['prompt']) ? $body['prompt'] : '';
     $pid = isset($body['pid']) && is_numeric($body['pid']) ? (int) $body['pid'] : 0;
-    $ip = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+    $ip = PromptBox::clientIpKey();
 
     [$ok, $tokenOrError] = PromptBox::createIntent($prompt, $pid, $ip);
     if (!$ok) {
@@ -91,8 +137,8 @@ if ($action === 'intent' || $action === 'login') {
         'ok'       => true,
         'token'    => $tokenOrError,
         'redirect' => $action === 'login'
-            ? PromptBox::loginUrl($tokenOrError)
-            : PromptBox::cartUrl($pid, $tokenOrError),
+            ? PromptBox::continueUrl($tokenOrError)
+            : PromptBox::continueUrl($tokenOrError, $pid),
     ], JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -116,7 +162,7 @@ if ($action === 'express') {
         $body = [];
     }
     // IP comes from the connection, never from the body itself.
-    $body['ip'] = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+    $body['ip'] = PromptBox::clientIpKey();
 
     $result = ExpressSignup::run($body);
     if (empty($result['ok'])) {
@@ -154,7 +200,12 @@ $endpointJson = json_encode($endpoint, JSON_UNESCAPED_SLASHES);
 // in the script body).
 $expressEnabled = class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
     && \WHMCS\Module\Server\Swarmz\Helpers::expressSignupEnabled();
+// WHMCS's own "Allow Client Registration" switch applies to this flow too.
+$expressEnabled = $expressEnabled && ExpressSignup::clientRegistrationAllowed();
 $expressJson = $expressEnabled ? 'true' : 'false';
+// The products the on-the-spot signup can complete (free ones). Any other
+// plan goes straight to the cart; the endpoint enforces the same rule.
+$expressPidsJson = json_encode($expressEnabled ? array_values(ExpressSignup::expressProductIds()) : []);
 $tosUrl = class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
     ? \WHMCS\Module\Server\Swarmz\Helpers::expressTosUrl()
     : '';
@@ -195,7 +246,10 @@ echo <<<JS
  * FRICTIONLESS ONBOARDING (host turns it on in Reseller Console → Prompt Box):
  * submitting the prompt opens a sign-up POPUP (email + password) and the
  * visitor lands straight in the builder. When it is OFF, submitting goes to the
- * classic cart flow, unchanged.
+ * classic cart flow, unchanged. The popup only ever sets up a FREE product;
+ * for a plan with a price the widget goes to the cart, exactly as with the
+ * switch off (submit() answers {ok:false, error:"checkout_required"} there),
+ * and shows the "Already have an account? Log in" link under the box.
  *
  * CUSTOMISE EVERYTHING — three ways, most-to-least turnkey:
  *  1. data-* copy: data-express-title, data-express-subtitle, data-email-label,
@@ -214,11 +268,12 @@ echo <<<JS
  *        SwarmzPromptBox.submit({prompt,email,password,tos}) -> Promise<{ok,redirect?,error?}>
  *        SwarmzPromptBox.login({prompt,pid})  -> Promise<{ok,redirect?,error?}>
  *            // RETURNING CUSTOMERS keep their prompt: stores the prompt and
- *            // resolves with the WHMCS login URL that carries it — send the
- *            // browser there (window.location.href = redirect). After login
- *            // the module routes the prompt into a workspace the customer
- *            // already owns (or sets up a new one, per the host's console
- *            // settings). With an empty prompt it resolves with the plain
+ *            // resolves with an address that carries it and leads to the
+ *            // WHMCS login page — send the browser there
+ *            // (window.location.href = redirect). After login
+ *            // the customer confirms on a small page and the prompt builds
+ *            // in a workspace they already own (or a new one, per the host's
+ *            // console settings). With an empty prompt it resolves with the plain
  *            // login URL. pid defaults to the widget's product.
  *        SwarmzPromptBox.on("prompt", fn)  // fn({prompt,pid}) when a prompt is submitted
  *        SwarmzPromptBox.on("result", fn)  // fn({ok,redirect?,error?}) after submit()
@@ -235,6 +290,7 @@ echo <<<JS
   if (!script) return;
   var ENDPOINT = {$endpointJson};
   var EXPRESS = {$expressJson};
+  var EXPRESS_PIDS = {$expressPidsJson};
   var EXPRESS_ENDPOINT = {$expressEndpointJson};
   var TOS_URL = {$tosUrlJson};
   var LOGIN_URL = {$loginUrlJson};
@@ -427,6 +483,7 @@ echo <<<JS
       ".spb-modal-err a{color:inherit;font-weight:600;cursor:pointer}" +
       ".spb-foot{margin-top:14px;text-align:center;font-size:12.5px}" +
       ".spb-login-link{color:var(--spb-muted);text-decoration:underline;cursor:pointer}" +
+      ".spb-under{margin-top:10px;font-size:14px}" +
       ".spb-checkout-link{display:block;margin-top:8px;color:var(--spb-muted);text-decoration:underline;cursor:pointer;font-size:12px}" +
       "@media(max-width:480px){.spb{padding:14px}.spb-go{width:100%;justify-content:center}.spb-modal{padding:20px}}";
 
@@ -457,6 +514,7 @@ echo <<<JS
           selectedPid = parseInt(p.pid, 10);
           Array.prototype.forEach.call(plansBox.children, function (el) { el.className = "spb-plan"; });
           chip.className = "spb-plan on";
+          syncUnder();
         }
         chip.addEventListener("click", pick);
         chip.addEventListener("keydown", function (ev) { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
@@ -676,6 +734,7 @@ echo <<<JS
             else if (res.error === "invalid_email") mErrText("That email doesn't look right \\u2014 please check it.");
             else if (res.error === "weak_password") mErrText("Please use a password of at least " + MIN_PASSWORD + " characters.");
             else if (res.error === "tos_required") mErrText("Please agree to the terms to continue.");
+            else if (res.error === "checkout_required") { closeModal(); submitClassic(); }
             else if (res.error === "network_error") mErrLink("Couldn't reach the sign-up service \\u2014 try again, or", "checkout instead", "#", function () { closeModal(); submitClassic(); });
             else mErrLink("Something went wrong \\u2014 try again, or", "checkout instead", "#", function () { closeModal(); submitClassic(); });
           });
@@ -712,9 +771,34 @@ echo <<<JS
       }
     }
 
+    // Returning customers: with on-the-spot sign-up on, a plan that goes
+    // through the cart has no popup, so its "log in" link (same text, same
+    // a=login flow that keeps the prompt) sits under the box instead.
+    var under = null;
+    function syncUnder() {
+      if (under) under.style.display = EXPRESS_PIDS.indexOf(selectedPid) === -1 ? "block" : "none";
+    }
+    if (EXPRESS && !headless) {
+      under = document.createElement("div");
+      under.className = "spb-under";
+      var underLink = document.createElement("a");
+      underLink.href = LOGIN_URL; underLink.className = "spb-login-link"; underLink.textContent = cfg.loginText;
+      var underBusy = false;
+      underLink.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        if (underBusy) return;
+        underBusy = true;
+        apiLogin({ prompt: field.value.trim(), pid: selectedPid }).then(function (res) {
+          window.location.href = (res && res.redirect) || LOGIN_URL;
+        });
+      });
+      under.appendChild(underLink);
+      syncUnder();
+    }
+
     function onGoClick() {
       var prompt = field.value.trim();
-      if (!EXPRESS) { submitClassic(); return; }
+      if (!EXPRESS || EXPRESS_PIDS.indexOf(selectedPid) === -1) { submitClassic(); return; }
       if (!prompt) { field.focus(); return; }
       if (headless) { emit("prompt", { prompt: prompt, pid: selectedPid }); return; }
       openModal(prompt);
@@ -726,6 +810,7 @@ echo <<<JS
     wrap.appendChild(field);
     wrap.appendChild(row);
     wrap.appendChild(err);
+    if (under) wrap.appendChild(under);
     root.appendChild(style);
     root.appendChild(wrap);
   }

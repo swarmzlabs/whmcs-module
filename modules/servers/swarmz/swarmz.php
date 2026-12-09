@@ -188,7 +188,7 @@ function _swarmz_configOptionsParams(): array
 
     if ($serverId > 0 && function_exists('localAPI')) {
         try {
-            $row = \WHMCS\Database\Capsule::table('tblservers')->where('id', $serverId)->first(['password', 'hostname', 'secure']);
+            $row = \WHMCS\Database\Capsule::table('tblservers')->where('id', $serverId)->where('type', 'swarmz')->first(['password', 'hostname', 'secure']);
             if ($row) {
                 if (!empty($row->hostname)) {
                     $params['serverhostname'] = (string) $row->hostname;
@@ -295,6 +295,19 @@ function swarmz_CreateAccount(array $params)
             return 'Swarmz: platform-create succeeded but no tenant_id was returned.';
         }
 
+        // The platform answers Create for a service it already knows with
+        // that service's workspace. A workspace that was ended (Terminate)
+        // stays ended, so say that instead of marking the service Active.
+        if (_swarmz_serviceHadWorkspace($serviceId) && _swarmz_workspaceHasEnded($api, $tenantId, $externalRef)) {
+            _swarmz_logModuleCall(
+                'CreateAccount.WorkspaceEnded',
+                ['external_ref' => $externalRef, 'tenant_id' => $tenantId],
+                ['error' => 'terminated']
+            );
+            return 'The workspace of this service was ended earlier (Terminate) and cannot be opened again. '
+                . 'Place a new order for the product to give the customer a new workspace.';
+        }
+
         $productId = isset($params['pid']) ? (int) $params['pid'] : null;
         Helpers::setTenantId($serviceId, $tenantId, $dashboardUrl, $productId);
 
@@ -320,6 +333,54 @@ function swarmz_CreateAccount(array $params)
     } catch (\Throwable $e) {
         _swarmz_logModuleCall('CreateAccount.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
         return Helpers::formatError($e, $api ? $api->maskedKey() : null);
+    }
+}
+
+/**
+ * True when Create runs for a service that already has, or had, a workspace:
+ * a tenant id is stored for it, or WHMCS lists it as Terminated or Cancelled.
+ * A first provision (no tenant id, status Pending) is not one of these.
+ *
+ * @param int $serviceId
+ * @return bool
+ */
+function _swarmz_serviceHadWorkspace(int $serviceId): bool
+{
+    $stored = Helpers::getTenantId($serviceId);
+    if ($stored !== null && $stored !== '') {
+        return true;
+    }
+    try {
+        $status = (string) \WHMCS\Database\Capsule::table('tblhosting')->where('id', $serviceId)->value('domainstatus');
+    } catch (\Throwable $e) {
+        return false;
+    }
+    return $status === 'Terminated' || $status === 'Cancelled';
+}
+
+/**
+ * True when the platform reports the workspace as ended: a usage read for
+ * that one workspace answers HTTP 410. Every other answer, a failed read
+ * included, counts as "not ended", so this never blocks a provision.
+ *
+ * @param Api    $api
+ * @param string $tenantId
+ * @param string $externalRef
+ * @return bool
+ */
+function _swarmz_workspaceHasEnded(Api $api, string $tenantId, string $externalRef): bool
+{
+    try {
+        $api->postPlatform('platform-usage', [
+            'tenant_id'    => $tenantId,
+            'external_ref' => $externalRef,
+            'period'       => 'current_month',
+        ]);
+        return false;
+    } catch (SwarmzApiException $e) {
+        return $e->getStatusCode() === 410;
+    } catch (\Throwable $e) {
+        return false;
     }
 }
 
@@ -497,8 +558,24 @@ function swarmz_ClientAreaAllowedFunctions()
  */
 function swarmz_buypack(array $params)
 {
+    // Ordering is a state change: it is only ever a POST from the packs
+    // modal, carrying the client area's own form token.
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        return 'Swarmz: that pack link is incomplete. Please try again from the service page.';
+    }
+    if (!function_exists('check_token')) {
+        return 'Swarmz: this request could not be verified. Please try again from the service page.';
+    }
+    if (check_token() === false) {
+        return 'Swarmz: this request could not be verified. Please try again from the service page.';
+    }
+    // A user of the account who may not place orders does not place this one.
+    if (!Helpers::sessionUserMay('orders')) {
+        return 'You do not have permission to place orders on this account. Please ask the account owner.';
+    }
+
     $serviceId = (int) ($params['serviceid'] ?? 0);
-    $packId = (int) ($_REQUEST['pack'] ?? 0);
+    $packId = (int) ($_POST['pack'] ?? 0);
     if ($serviceId <= 0 || $packId <= 0) {
         return 'Swarmz: that pack link is incomplete. Please try again from the service page.';
     }
@@ -506,14 +583,23 @@ function swarmz_buypack(array $params)
     // Authoritative validation: the addon must be one of THIS service's
     // purchasable mapped packs (assigned to the product, not hidden/retired).
     $valid = false;
+    $isFreePack = false;
     foreach (Helpers::creditPackOffers($serviceId) as $offer) {
         if ((int) $offer['addonId'] === $packId) {
             $valid = true;
+            $isFreePack = ((string) ($offer['cycle'] ?? '')) === 'free';
             break;
         }
     }
     if (!$valid) {
         return 'Swarmz: that pack is not available for this service.';
+    }
+
+    // A pack that costs nothing is a one-off per service: it activates and
+    // grants without a payment, so a second order of the same pack is refused
+    // here (and never granted — see Helpers::grantOneCreditPack()).
+    if ($isFreePack && Helpers::freePackClaimed($serviceId, $packId, 0, true)) {
+        return 'Swarmz: this free pack has already been added to this service.';
     }
 
     // CHECKOUT FLOW (v1.18.0) — host-selected on the console Appearance
@@ -564,9 +650,12 @@ function swarmz_buypack(array $params)
     }
     $payMethod = '';
     try {
-        $svc = \WHMCS\Database\Capsule::table('tblhosting')->where('id', $serviceId)->first(['paymentmethod', 'userid']);
+        $svc = \WHMCS\Database\Capsule::table('tblhosting')->where('id', $serviceId)->first(['paymentmethod', 'userid', 'domainstatus']);
         if (!$svc || (int) $svc->userid !== $clientId) {
             return 'Swarmz: that service does not belong to this account.';
+        }
+        if ((string) ($svc->domainstatus ?? '') !== 'Active') {
+            return 'Swarmz: packs can only be added to an active service.';
         }
         $payMethod = (string) $svc->paymentmethod;
     } catch (\Throwable $e) {
@@ -598,7 +687,10 @@ function swarmz_buypack(array $params)
         'orderid' => $orderId, 'invoiceid' => $invoiceId, 'flow' => $flow,
     ]);
 
-    if ($invoiceId > 0) {
+    // WHMCS 9 writes an invoice for an order that costs nothing too — 0.00,
+    // settled at once. That is a free pack like one without an invoice.
+    $nothingToPay = $invoiceId <= 0 || Helpers::invoiceHasNothingToPay($invoiceId);
+    if (!$nothingToPay) {
         // Paid pack → straight to payment.
         if (!headers_sent()) {
             header('Location: ' . $abs('viewinvoice.php?id=' . $invoiceId), true, 303);
@@ -614,6 +706,12 @@ function swarmz_buypack(array $params)
         $acc = localAPI('AcceptOrder', ['orderid' => $orderId]);
         _swarmz_logModuleCall('BuyPack.AutoAccepted', ['orderid' => $orderId], ['result' => $acc['result'] ?? 'n/a']);
     }
+    if ($invoiceId > 0) {
+        // With a 0.00 invoice no payment ever arrives to trigger the grant:
+        // grant its pack lines now. Same key as the payment path and the
+        // daily sweep (invoice + instance), so it is granted once.
+        Helpers::grantCreditPacksOnInvoice($invoiceId);
+    }
     if (!headers_sent()) {
         header('Location: ' . $abs('clientarea.php?action=productdetails&id=' . $serviceId . '&packok=1'), true, 303);
         exit;
@@ -623,6 +721,11 @@ function swarmz_buypack(array $params)
 
 function swarmz_launch(array $params)
 {
+    // Same rule WHMCS applies to its own single sign-on link: a user of the
+    // account needs the "Perform Single Sign-On" permission.
+    if (!Helpers::sessionUserMay('productsso')) {
+        return 'You do not have permission to open the editor for this account. Please ask the account owner.';
+    }
     $result = _swarmz_doSso($params);
 
     if (!empty($result['success']) && !empty($result['redirectTo'])) {
@@ -677,7 +780,7 @@ function swarmz_launch(array $params)
  * everything server-side).
  *
  * IMPORTANT: the endpoint resolves the workspace ONLY by tenant_id; passing
- * external_ref alone returns account-wide aggregate (a leak in this context).
+ * external_ref alone returns the account-wide aggregate, not this workspace's.
  * We therefore only call it once we know the tenant_id — otherwise we return
  * a tidy "not provisioned yet" response without hitting the API.
  *
@@ -771,7 +874,7 @@ function swarmz_UsageUpdate(array $params)
         $isSoft = ($e->getErrorCode() === 'usage_read_failed');
         _swarmz_logModuleCall(
             $isSoft ? 'UsageUpdate.SoftUnavailable' : 'UsageUpdate.Error',
-            $params,
+            Helpers::paramsForLog($params),
             ['error' => $e->getMessage(), 'status' => $e->getStatusCode()]);
         // On a soft/hard failure, fall back to the daily-cron usage cache (if
         // present) so the client area still shows recent spend numbers rather
@@ -1200,17 +1303,42 @@ function swarmz_AdminServicesTabFields(array $params)
     if ($tenantId !== null) {
         if (Helpers::addonSetting('version') !== null) {
             $ssoUrl = 'addonmodules.php?module=swarmz&swarmz_action=adminsso&serviceid=' . $serviceId;
-            $ssoLink = '<a href="' . htmlspecialchars($ssoUrl, ENT_QUOTES) . '" target="_blank" rel="noopener" '
+            // Carries the admin form token, so the sign-in only ever starts
+            // from this button.
+            if (function_exists('generate_token')) {
+                try {
+                    $adminToken = generate_token('plain');
+                } catch (\Throwable $e) {
+                    $adminToken = null;
+                }
+                if (is_string($adminToken) && preg_match('/^[A-Za-z0-9]{16,128}$/', $adminToken)) {
+                    $ssoUrl .= '&token=' . $adminToken;
+                }
+            }
+            $ssoLink = '<a id="swz-open-workspace" href="' . htmlspecialchars($ssoUrl, ENT_QUOTES) . '" target="_blank" rel="noopener" '
                 . 'class="btn btn-sm btn-info">Open workspace (signs you in) &raquo;</a>';
+            // WHMCS's own sign-in button at the top of this page needs a
+            // server record. A store that keeps its API key in the Reseller
+            // Console has none, so there that button opens this link.
+            if (empty($params['serverid']) && empty($params['server'])) {
+                $ssoLink .= '<script>(function(){var l=document.getElementById("swz-open-workspace"),'
+                    . 'b=document.querySelector("button[onclick*=singlesignon]");'
+                    . 'if(l&&b){b.onclick=function(){l.click();return false;};}})();</script>';
+            }
         } else {
             $ssoLink = '<em>activate the Swarmz Reseller Console addon to enable one-click admin sign-in</em>';
         }
     }
 
-    $dashLink = $dashboardUrl !== null
-        ? '<a href="' . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '" target="_blank" rel="noopener">'
-            . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '</a> <span style="opacity:.6;">(unauthenticated link)</span>'
-        : '<em>not provisioned yet</em>';
+    // Only an https URL becomes a link; anything else is shown as plain text.
+    if ($dashboardUrl === null) {
+        $dashLink = '<em>not provisioned yet</em>';
+    } elseif (preg_match('#^https://#i', $dashboardUrl)) {
+        $dashLink = '<a href="' . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '" target="_blank" rel="noopener noreferrer">'
+            . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '</a> <span style="opacity:.6;">(unauthenticated link)</span>';
+    } else {
+        $dashLink = '<code style="font-size:12px;">' . htmlspecialchars($dashboardUrl, ENT_QUOTES) . '</code>';
+    }
 
     return [
         'Swarmz Tenant'    => $tenantLabel,
@@ -1248,14 +1376,36 @@ function swarmz_AdminLink(array $params)
     return '<a href="' . htmlspecialchars($url, ENT_QUOTES) . '" target="_blank" rel="noopener" class="btn btn-info">Open workspace</a>';
 }
 
+/*
+ * One name, two modules. WHMCS calls the provisioning module's client-area
+ * output swarmz_ClientArea() and the Reseller Console addon's client-area
+ * page swarmz_clientarea(); PHP function names ignore case, so that is one
+ * function. Whichever of the two files loads first defines it, and it hands
+ * each call to the module it is meant for: a provisioning call carries the
+ * service ("serviceid"), an addon call does not. Keep this block identical
+ * in modules/servers/swarmz/swarmz.php and modules/addons/swarmz/swarmz.php.
+ */
+if (!function_exists('swarmz_clientarea')) {
+    function swarmz_clientarea($vars)
+    {
+        $vars = is_array($vars) ? $vars : [];
+        $server = function_exists('_swarmz_server_clientArea');
+        $addon = function_exists('_swarmz_addon_clientArea');
+        if ($server && (!$addon || isset($vars['serviceid']))) {
+            return _swarmz_server_clientArea($vars);
+        }
+        return $addon ? _swarmz_addon_clientArea($vars) : [];
+    }
+}
+
 /**
  * Client-area output for this service. Renders the "Open AI Editor" button
- * plus a usage panel.
+ * plus a usage panel. WHMCS reaches it as swarmz_ClientArea(), above.
  *
  * @param array $params
  * @return array
  */
-function swarmz_ClientArea(array $params)
+function _swarmz_server_clientArea(array $params)
 {
     $serviceId = (int) ($params['serviceid'] ?? 0);
     $tenantId = Helpers::getTenantId($serviceId);
@@ -1296,6 +1446,7 @@ function swarmz_ClientArea(array $params)
     return [
         'templatefile' => 'overview',
         'vars' => [
+            'swzFormToken'         => Helpers::formToken(),
             'tenantId'             => $tenantId,
             'serviceId'            => $serviceId,
             'dashboardUrl'         => $dashboardUrl,
@@ -1566,7 +1717,8 @@ function _swarmz_doSso(array $params): array
         }
         return [
             'success'  => false,
-            'errorMsg' => 'Swarmz: SSO endpoint did not return a redirectTo URL.',
+            'errorMsg' => 'The editor could not be opened just now. Please try again — '
+                . 'if this keeps happening, contact support.',
         ];
     } catch (SwarmzApiException $e) {
         _swarmz_logModuleCall('SSO.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage(), 'status' => $e->getStatusCode()]);
@@ -1575,10 +1727,13 @@ function _swarmz_doSso(array $params): array
             'errorMsg' => _swarmz_ssoFriendlyError($e),
         ];
     } catch (\Throwable $e) {
-        _swarmz_logModuleCall('SSO.Error', Helpers::paramsForLog($params), ['error' => $e->getMessage()]);
+        _swarmz_logModuleCall('SSO.Error', Helpers::paramsForLog($params), [
+            'error' => Helpers::formatError($e, $api ? $api->maskedKey() : null),
+        ]);
         return [
             'success'  => false,
-            'errorMsg' => Helpers::formatError($e, $api ? $api->maskedKey() : null),
+            'errorMsg' => 'The editor could not be opened just now. Please try again — '
+                . 'if this keeps happening, contact support.',
         ];
     }
 }

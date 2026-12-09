@@ -133,8 +133,9 @@ class PromptBox
     /**
      * Record one express-signup attempt for this IP (outcome-independent), so
      * countExpressAttempts() throttles by requests reaching the endpoint rather
-     * than by successful signups. Best-effort — a logging failure must never
-     * block or fail the signup it is meant to rate-limit.
+     * than by successful signups. The caller records first and counts
+     * second, and treats a row it could not write as "no signup" — the limit
+     * is never skipped because its own table is unavailable.
      *
      * Returns the inserted row id (0 on failure), so the caller can later
      * attach this request's outcome via finishExpressAttempt(). That pairing
@@ -329,6 +330,51 @@ class PromptBox
         $goto = 'clientarea.php?' . self::CART_PARAM . '=' . rawurlencode($token);
         return $base . '/index.php?rp=/login&' . self::CART_PARAM . '=' . rawurlencode($token)
             . '&goto=' . rawurlencode($goto);
+    }
+
+    /**
+     * Where the widget sends a visitor with their prompt (the answer of
+     * promptbox.php?a=intent and ?a=login): the module's own hand-over
+     * address, promptbox.php?a=go. It keeps the token in the visitor's WHMCS
+     * session and sends the browser on to continueTarget() — with a product
+     * ($pid) to the cart, without one to the client area or the login page.
+     */
+    public static function continueUrl(string $token, int $pid = 0): string
+    {
+        return rtrim(self::systemUrl(), '/') . '/modules/addons/swarmz/promptbox.php?a=go'
+            . ($pid > 0 ? '&pid=' . $pid : '')
+            . '&' . self::CART_PARAM . '=' . rawurlencode($token);
+    }
+
+    /**
+     * The address promptbox.php?a=go redirects to.
+     *
+     * With a product: the cart (cartUrl()). WHMCS may run a redirect or two
+     * of its own before the first cart page renders, and the token in the
+     * address does not always survive them — which is why a=go has already
+     * put it in the session.
+     *
+     * Without one: a browser that is already logged in to the client area
+     * never sees WHMCS's login page (WHMCS sends it straight on, without the
+     * prompt), so it goes to the client area with the token; everyone else
+     * goes to the login page (loginUrl()).
+     *
+     * Anything that is not a token travels no further: the cart is opened
+     * without it, and the login hand-over ends on the plain client area.
+     */
+    public static function continueTarget(string $token, bool $loggedIn, int $pid = 0): string
+    {
+        $base = rtrim(self::systemUrl(), '/');
+        $isToken = preg_match('/^[a-f0-9]{32}$/', $token) === 1;
+        if ($pid > 0) {
+            return self::cartUrl($pid, $isToken ? $token : '');
+        }
+        if (!$isToken) {
+            return $base . '/clientarea.php';
+        }
+        return $loggedIn
+            ? $base . '/clientarea.php?' . self::CART_PARAM . '=' . $token
+            : self::loginUrl($token);
     }
 
     /**
@@ -540,9 +586,165 @@ class PromptBox
         } catch (\Throwable $e) {
             // fall through
         }
-        // Last resort: derive from the current request.
-        $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
-        $host = isset($_SERVER['HTTP_HOST']) ? (string) $_SERVER['HTTP_HOST'] : 'localhost';
-        return $scheme . '://' . $host;
+        // No SystemURL configured: answer with relative URLs. The address is
+        // never derived from the request's own Host header.
+        return '';
+    }
+
+    /** Query parameter of the cart's "remove this prompt" link. */
+    const CART_REMOVE_PARAM = 'swzp_remove';
+
+    /** Session key: the prompt token the cart or checkout page last showed. */
+    const SESSION_SHOWN_KEY = 'swarmz_prompt_shown';
+
+    /**
+     * Session key: the prompt token the widget's cart link brought in
+     * together with a plan (promptbox.php?a=go with a product).
+     */
+    const SESSION_CART_KEY = 'swarmz_prompt_cart';
+
+    /**
+     * Whether the session's prompt belongs to the cart: the widget's cart
+     * link brought it in with a plan ($cartToken is the session's
+     * SESSION_CART_KEY). Such a prompt is shown in the cart and goes with an
+     * order placed there; a signed-in customer who leaves the cart for
+     * another page — or empties it — is not sent anywhere with it.
+     */
+    public static function ridesWithCart(string $token, string $cartToken): bool
+    {
+        return $token !== '' && $cartToken !== '' && hash_equals($cartToken, $token);
+    }
+
+    /** The client account this session is signed in to (0 when none). */
+    public static function sessionClientId(): int
+    {
+        $id = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
+        if ($id > 0) {
+            return $id;
+        }
+        try {
+            if (class_exists('\\WHMCS\\Authentication\\CurrentUser')) {
+                $client = (new \WHMCS\Authentication\CurrentUser())->client();
+                if ($client && (int) $client->id > 0) {
+                    return (int) $client->id;
+                }
+            }
+        } catch (\Throwable $e) {
+            // none
+        }
+        return 0;
+    }
+
+    /**
+     * Whether the session's prompt may be attached to service $serviceId:
+     * the cart or checkout page has shown this very prompt in this session,
+     * the request is a client-area one, and the service belongs to the
+     * signed-in client — or, where the session names no client, is one
+     * registered since yesterday. With $fresh (provisioning, which can run
+     * long after an order was placed) both hold: the signed-in client's
+     * own service, registered since yesterday.
+     */
+    public static function sessionMayBind(string $token, int $serviceId, bool $fresh = false): bool
+    {
+        if ($token === '' || $serviceId <= 0 || defined('ADMINAREA')) {
+            return false;
+        }
+        $shown = isset($_SESSION[self::SESSION_SHOWN_KEY]) ? (string) $_SESSION[self::SESSION_SHOWN_KEY] : '';
+        if ($shown === '' || !hash_equals($shown, $token)) {
+            return false;
+        }
+        try {
+            $row = Capsule::table('tblhosting')->where('id', $serviceId)->first(['userid', 'regdate']);
+        } catch (\Throwable $e) {
+            return false;
+        }
+        if (!$row) {
+            return false;
+        }
+        $clientId = self::sessionClientId();
+        $registered = substr((string) ($row->regdate ?? ''), 0, 10);
+        $justRegistered = $registered !== '' && $registered >= date('Y-m-d', time() - 86400);
+        if ($clientId > 0) {
+            if ((int) $row->userid !== $clientId) {
+                return false;
+            }
+            return !$fresh || $justRegistered;
+        }
+        return !$fresh && $justRegistered;
+    }
+
+    /**
+     * The block the cart shows for a prompt it is carrying: the prompt in
+     * full, and a link that takes it off the order. Plain markup with the
+     * client theme's own alert class, so it sits in any order form.
+     */
+    public static function cartNoticeHtml(string $prompt, string $title, string $removeLabel, string $removeUrl): string
+    {
+        $prompt = trim($prompt);
+        if ($prompt === '') {
+            return '';
+        }
+        $e = static function (string $s): string {
+            return htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        };
+        return '<div class="alert alert-info swz-cart-prompt" style="text-align:left;margin:16px 0;">'
+            . '<strong>' . $e($title) . '</strong>'
+            . '<div style="margin:8px 0;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;">' . $e($prompt) . '</div>'
+            . '<a href="' . $e($removeUrl) . '">' . $e($removeLabel) . '</a>'
+            . '</div>';
+    }
+
+    /**
+     * The visitor's address as the per-IP limits count it. Prefers WHMCS's
+     * own resolver (it honours the host's Trusted Proxies setting, so a
+     * visitor behind the host's CDN or load balancer is counted on their own
+     * address, not the proxy's) and falls back to the connection address.
+     * An IPv6 visitor is counted by their /64 network: one subscriber holds a
+     * whole /64, so counting single addresses would hand them a fresh
+     * allowance with every address. Never taken from the request body.
+     */
+    public static function clientIpKey(): string
+    {
+        $ip = '';
+        $getters = [
+            ['\\App', 'getRemoteIp'],
+            ['\\WHMCS\\Utility\\Environment\\CurrentUser', 'getIP'],
+        ];
+        foreach ($getters as $getter) {
+            try {
+                if (class_exists($getter[0]) && is_callable($getter)) {
+                    $ip = trim((string) call_user_func($getter));
+                }
+            } catch (\Throwable $e) {
+                $ip = '';
+            }
+            if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP) !== false) {
+                break;
+            }
+            $ip = '';
+        }
+        if ($ip === '' || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            $ip = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+        }
+        return self::rateKey($ip);
+    }
+
+    /** Normalise an address for counting: IPv4 as-is, IPv6 as its /64. */
+    public static function rateKey(string $ip): string
+    {
+        $ip = trim($ip);
+        if ($ip === '' || strpos($ip, ':') === false) {
+            return $ip;
+        }
+        $bin = @inet_pton($ip);
+        if ($bin === false || strlen($bin) !== 16) {
+            return $ip;
+        }
+        if (substr($bin, 0, 12) === "\0\0\0\0\0\0\0\0\0\0\xff\xff") {
+            $v4 = @inet_ntop(substr($bin, 12));
+            return is_string($v4) ? $v4 : $ip; // IPv4-mapped
+        }
+        $net = @inet_ntop(substr($bin, 0, 8) . str_repeat("\0", 8));
+        return is_string($net) ? $net . '/64' : $ip;
     }
 }

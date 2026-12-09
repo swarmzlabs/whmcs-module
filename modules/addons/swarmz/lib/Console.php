@@ -112,13 +112,16 @@ class Console
         if ($action === '') {
             $out .= $this->upgradesConfigNotice();
         }
+        $out .= $this->workingDirsNotice();
+        $out .= $this->systemUrlNotice();
 
         // Admin SSO launcher (v1.11.0) — "Open workspace" from the admin
         // service tab. Mints a fresh platform-sso redirect server-side and
         // 302s in a new tab, mirroring the client area's `launch` action
         // (which admins can't use: sso.php?direct requires a CLIENT session,
-        // and AdminLink only renders on the Servers config page). GET-safe:
-        // minting a short-lived redirect is idempotent and mutates nothing.
+        // and AdminLink only renders on the Servers config page). The link
+        // carries the admin form token; without it the admin gets a
+        // one-click confirmation first.
         // On success renderAdminSso() redirects + exits; returning here means
         // failure, so render the error inside the console shell.
         if ($action === 'adminsso') {
@@ -617,7 +620,7 @@ class Console
         $out .= '</div>';
 
         // Builder JS: rebuild the snippet text + preview on any input change.
-        $jsUrlJson = json_encode($jsUrl, JSON_UNESCAPED_SLASHES);
+        $jsUrlJson = json_encode($jsUrl, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
         $out .= '<script>(function(){'
             . 'var jsUrl=' . $jsUrlJson . ';'
             . 'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");}'
@@ -720,9 +723,7 @@ class Console
         }
 
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_ec_save'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $policyIn = strtolower(trim((string) ($_POST['swz_ec_policy'] ?? 'recent')));
             if (!in_array($policyIn, \WHMCS\Module\Server\Swarmz\Helpers::EXISTING_CUSTOMER_POLICIES, true)) {
                 $policyIn = 'recent';
@@ -747,7 +748,7 @@ class Console
             'recent' => ['Most recently opened', 'The workspace the customer last launched into the editor. New installs: launches are recorded from this version on; never-opened workspaces fall back to the newest. Recommended.'],
             'newest' => ['Newest workspace', 'The most recently ordered active workspace.'],
             'oldest' => ['Oldest workspace', 'The customer&rsquo;s longest-standing active workspace.'],
-            'ask'    => ['Ask the customer', 'Show a small page listing their workspaces with a &ldquo;Build it here&rdquo; button each, plus &ldquo;Start a new workspace&rdquo;.'],
+            'ask'    => ['No preference', 'List their workspaces most recently opened first, with no pick of yours.'],
         ];
         $policyOptions = '';
         foreach ($policies as $key => $info) {
@@ -766,18 +767,19 @@ class Console
 
         $out = '<div class="swz-section"><h3 class="swz-section-title">Existing customers</h3>';
         $out .= '<p class="swz-section-sub">When a visitor who already has an account types a prompt, the widget sends them to '
-            . 'log in <strong>with the prompt</strong>. After login it is routed into a workspace they own &mdash; '
-            . 'the prompt is never lost in the client area.</p>';
+            . 'log in <strong>with the prompt</strong>. After login they see the prompt on a small page listing their workspaces, '
+            . 'with a &ldquo;Build it here&rdquo; button each and &ldquo;Start a new workspace&rdquo; &mdash; one click and it is building. '
+            . 'The prompt is never lost in the client area.</p>';
         $out .= $saved;
         $out .= '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '">'
             . $token
             . '<input type="hidden" name="swz_ec_save" value="1" />'
             . '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px 34px;max-width:860px;">'
-            . '<div><div class="swz-strong" style="margin-bottom:8px;">Which workspace builds the prompt?</div>' . $policyOptions
-            . '<p class="swz-muted" style="margin:4px 0 0;">Workspaces with no credits left are skipped automatically (when the customer has 2&ndash;5).</p></div>'
+            . '<div><div class="swz-strong" style="margin-bottom:8px;">Which workspace is offered first?</div>' . $policyOptions
+            . '<p class="swz-muted" style="margin:4px 0 0;">Workspaces with no credits left are left off the list (when the customer has 2&ndash;5).</p></div>'
             . '<div><label style="display:block;font-size:12px;color:#6b7280;">Starter product &mdash; for customers with no active workspace<br>'
             . '<select name="swz_ec_starter" style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;">' . $starterOptions . '</select></label>'
-            . '<p class="swz-muted" style="margin:6px 0 14px;">A <strong>free</strong> starter is ordered and activated for them on the spot, the prompt attached, and the editor opens. '
+            . '<p class="swz-muted" style="margin:6px 0 14px;">A <strong>free</strong> starter is offered as &ldquo;Start a new workspace&rdquo;: one click orders and activates it, the prompt attached, and the editor opens. '
             . 'A paid starter &mdash; or &ldquo;Send to cart&rdquo; &mdash; lands them in the cart with the product preselected and the prompt riding along (the plan they picked in the widget when no starter is set).</p>'
             . '<label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;cursor:pointer;">'
             . '<input type="checkbox" name="swz_ec_open_after_checkout" value="1" style="margin-top:2px;"' . ($openAfter ? ' checked' : '') . ' />'
@@ -901,11 +903,11 @@ class Console
      */
     private function renderExpressSignupCard(): string
     {
+        require_once __DIR__ . '/ExpressSignup.php';
+        $products = PromptBox::swarmzProducts();
         $saved = '';
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_express_save'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $enabledIn = !empty($_POST['swz_express_enabled']) ? 'on' : 'off';
             $tosUrlIn = trim((string) ($_POST['swz_express_tos_url'] ?? ''));
             $tosUrlIn = preg_match('#^https?://#i', $tosUrlIn) ? $tosUrlIn : '';
@@ -917,6 +919,27 @@ class Console
                 $minPassIn = 8;
             }
             $minPassIn = max(6, min(64, (int) $minPassIn));
+            // The plans that skip the cart and checkout: only products of
+            // this module that cost nothing can be on the list.
+            $ticked = [];
+            $posted = isset($_POST['swz_express_pids']) && is_array($_POST['swz_express_pids']) ? $_POST['swz_express_pids'] : [];
+            foreach ($posted as $v) {
+                if (is_scalar($v) && (int) $v > 0) {
+                    $ticked[(int) $v] = true;
+                }
+            }
+            $chosen = [];
+            foreach ($products as $p) {
+                $pid = (int) $p['pid'];
+                if (isset($ticked[$pid]) && ExpressSignup::isFreeProduct($pid)) {
+                    $chosen[] = $pid;
+                }
+            }
+            // With no product to list there was nothing to tick: the choice
+            // stays as it was.
+            if (!empty($products)) {
+                $this->saveAddonSetting('Express Products', implode(',', $chosen));
+            }
             $this->saveAddonSetting('Express Signup', $enabledIn);
             $this->saveAddonSetting('Express ToS URL', $tosUrlIn);
             $this->saveAddonSetting('Express Min Password', (string) $minPassIn);
@@ -931,6 +954,34 @@ class Console
         $minPassword = \WHMCS\Module\Server\Swarmz\Helpers::expressMinPassword();
         $token = $this->adminFormToken();
 
+        // One row per product of this module: a free one can be ticked, one
+        // with a price always goes through the cart.
+        $choice = \WHMCS\Module\Server\Swarmz\Helpers::expressProductChoice();
+        $planRows = '';
+        foreach ($products as $p) {
+            $pid = (int) $p['pid'];
+            $free = ExpressSignup::isFreeProduct($pid);
+            $checked = $free && ($choice === null || in_array($pid, $choice, true));
+            if (!$free) {
+                $note = 'Has a price, a setup fee or paid options &mdash; always goes through the cart and checkout.';
+            } elseif (!ExpressSignup::isOrderableProduct($pid)) {
+                $note = 'Free, but retired or out of stock right now &mdash; goes to the cart until it is on sale again.';
+            } else {
+                $note = 'Free &mdash; new visitors can start on it without the cart and checkout.';
+            }
+            $planRows .= '<label style="display:flex;align-items:flex-start;gap:8px;font-size:13px;margin:0 0 10px;'
+                . ($free ? 'cursor:pointer;' : 'color:#6b7280;') . '">'
+                . '<input type="checkbox" name="swz_express_pids[]" value="' . $pid . '" style="margin-top:2px;"'
+                . ($checked ? ' checked' : '') . ($free ? '' : ' disabled') . ' />'
+                . '<span><strong>' . $this->esc($p['name']) . '</strong> [#' . $pid . ']' . (!empty($p['hidden']) ? ' (hidden)' : '')
+                . '<br>' . $note . '</span></label>';
+        }
+        if ($planRows === '') {
+            $planRows = '<p class="swz-muted" style="margin:0 0 10px;">No products use the Swarmz provisioning module yet.</p>';
+        } elseif ($choice === null) {
+            $planRows .= '<p class="swz-muted" style="margin:0 0 10px;">No choice has been saved yet, so every free plan is ticked. Save to keep the plans you want.</p>';
+        }
+
         $out = '<div class="swz-section"><h3 class="swz-section-title">Frictionless onboarding</h3>';
         $out .= '<p class="swz-section-sub">A swarmz.net-style signup for this Prompt Box: the visitor submits their '
             . 'prompt, then just an email and a password &mdash; no address, no billing &mdash; and lands straight in '
@@ -944,6 +995,12 @@ class Console
             . '<input type="checkbox" name="swz_express_enabled" value="1" style="margin-top:2px;"' . ($enabled ? ' checked' : '') . ' />'
             . '<span><strong>Turn on frictionless onboarding.</strong> Off by default.</span>'
             . '</label>'
+            . '<div style="margin:0 0 14px;max-width:560px;">'
+            . '<div style="font-size:13px;font-weight:600;margin:0 0 4px;">Plans that skip the cart and checkout</div>'
+            . '<p class="swz-muted" style="margin:0 0 10px;">Tick the free plans a new visitor can start on right away. '
+            . 'Every other plan goes through the cart and checkout, exactly as it does with the switch above off.</p>'
+            . $planRows
+            . '</div>'
             . '<label style="display:block;font-size:12px;color:#6b7280;max-width:420px;">Terms of Service URL (optional)<br>'
             . '<input type="text" name="swz_express_tos_url" value="' . $this->esc($tosUrl) . '" placeholder="https://example.com/terms" '
             . 'style="width:100%;margin-top:4px;padding:6px;border:1px solid #d1d5db;border-radius:6px;" /></label>'
@@ -958,8 +1015,10 @@ class Console
             '<strong>What to check before turning this on:</strong>'
             . '<ul style="margin:8px 0 0;padding-left:18px;">'
             . '<li>The product behind this widget is a Swarmz product with a <strong>Plan</strong> selected (Products/Services &rarr; Module Settings).</li>'
+            . '<li>It only sets up the <strong>free</strong> plans ticked above (price 0.00, no setup fee, no paid options) that are on sale and in stock. For any other product the widget sends the visitor to the cart, exactly as it does with this switch off.</li>'
             . '<li>The $0 order this creates is auto-accepted, which <strong>bypasses fraud screening</strong> for that order.</li>'
-            . '<li>A stricter per-IP rate limit applies than the plain Prompt Box.</li>'
+            . '<li>It follows WHMCS&rsquo;s own <strong>Allow Client Registration</strong> setting: with registration switched off there, this form is off too.</li>'
+            . '<li>A stricter per-IP rate limit applies than the plain Prompt Box. The form has no captcha of its own &mdash; if your store sees automated sign-ups, put bot protection in front of the page that carries the widget.</li>'
             . '<li>Visitors already on the page keep the mode they loaded with until they reload &mdash; the toggle reaches new page loads immediately.</li>'
             . '</ul>'
         );
@@ -1313,8 +1372,9 @@ class Console
                 $when = substr((string) $inv['created_at'], 0, 10);
             }
             $link = '';
-            if (!empty($inv['hosted_invoice_url'])) {
-                $link = '<a href="' . $this->esc((string) $inv['hosted_invoice_url']) . '" target="_blank" rel="noopener">View</a>';
+            // Only an https address becomes a link.
+            if (!empty($inv['hosted_invoice_url']) && preg_match('#^https://#i', (string) $inv['hosted_invoice_url'])) {
+                $link = '<a href="' . $this->esc((string) $inv['hosted_invoice_url']) . '" target="_blank" rel="noopener noreferrer">View</a>';
             }
             $rows .= '<tr>'
                 . '<td>' . $this->esc($when) . '</td>'
@@ -1466,17 +1526,45 @@ class Console
     }
 
     /**
-     * CSRF hidden-input markup for admin POST forms. WHMCS's generate_token()
-     * is not guaranteed to return a string — depending on the WHMCS version
-     * and CSRF configuration it can return null — so every form must source
-     * its token here, never from generate_token() directly.
+     * Hidden-input markup carrying WHMCS's admin form token, for every POST
+     * form the console renders. generate_token() is not guaranteed to return
+     * a string on every WHMCS version, so every form sources its token here,
+     * never from generate_token() directly. '' when no token is available
+     * (WHMCS still adds its own to POST forms on output).
      */
     private function adminFormToken(): string
+    {
+        $plain = $this->adminTokenValue();
+        return $plain === '' ? '' : '<input type="hidden" name="token" value="' . $this->esc($plain) . '" />';
+    }
+
+    /** The bare admin form token ('' when unavailable). */
+    private function adminTokenValue(): string
     {
         if (!function_exists('generate_token')) {
             return '';
         }
-        return (string) generate_token('WHMCS.admin.default');
+        try {
+            $plain = generate_token('plain');
+        } catch (\Throwable $e) {
+            return '';
+        }
+        return (is_string($plain) && preg_match('/^[A-Za-z0-9]{16,128}$/', $plain)) ? $plain : '';
+    }
+
+    /**
+     * Every console request that changes something passes here first.
+     * WHMCS's check_token() stops the request when the token is missing or
+     * wrong; where that function does not exist, nothing is changed.
+     */
+    private function requireAdminToken(): void
+    {
+        if (!function_exists('check_token')) {
+            throw new \RuntimeException('The form token could not be checked, so nothing was changed.');
+        }
+        if (check_token('WHMCS.admin.default') === false) {
+            throw new \RuntimeException('The form token was not accepted, so nothing was changed.');
+        }
     }
 
     private function safePeriod(string $p): string
@@ -1549,9 +1637,7 @@ class Console
 
         // Explicit, admin-clicked install — never automatic.
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_do_update'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $result = Updater::performUpdate(isset($_POST['swz_confirm_overwrite']));
             if (!empty($result['ok'])) {
                 return $out . $this->notice('success',
@@ -1577,7 +1663,11 @@ class Console
         }
 
         if (!Updater::updateAvailable($info)) {
-            $out .= $this->notice('success', 'You are up to date &mdash; v' . $this->esc($current) . ' is the latest release.');
+            $latest = isset($info['version']) ? (string) $info['version'] : '';
+            $out .= $this->notice('success', ($latest !== '' && version_compare($current, $latest, '>'))
+                ? 'You are on v' . $this->esc($current) . ', which is newer than the latest published release (v'
+                    . $this->esc($latest) . '). There is nothing to install.'
+                : 'You are up to date &mdash; v' . $this->esc($current) . ' is the latest release.');
             return $out;
         }
 
@@ -1661,7 +1751,7 @@ class Console
             . $confirm
             . '<p style="margin:14px 0 0;"><button type="submit" class="swz-btn"' . $btnAttrs . ' '
             . 'style="background:#4f46e5;border-color:#4f46e5;color:#fff;font-weight:600;">Update to v' . $this->esc((string) $info['version']) . '</button> '
-            . '<span class="swz-muted" style="margin-left:8px;">Downloads the signed release, verifies its SHA-256 checksum, backs up the current files, then installs. Settings and data are untouched.</span></p>'
+            . '<span class="swz-muted" style="margin-left:8px;">Downloads the release from the module&rsquo;s official repository, verifies its SHA-256 checksum, backs up the current files, then installs. Settings and data are untouched.</span></p>'
             . '</form>';
 
         return $out;
@@ -1725,15 +1815,62 @@ class Console
         return '$' . number_format($n, 2);
     }
 
+    /**
+     * Housekeeping on every console load: remove the updater's own working
+     * folders (a previous module copy moved aside during an update). Says so
+     * only when one could not be removed.
+     */
+    private function workingDirsNotice(): string
+    {
+        try {
+            $left = Updater::sweepWorkingDirs();
+        } catch (\Throwable $e) {
+            return '';
+        }
+        if (empty($left)) {
+            return '';
+        }
+        $list = '';
+        foreach ($left as $dir) {
+            $list .= '<br><code>' . $this->esc((string) $dir) . '</code>';
+        }
+        return $this->notice('warning',
+            '<strong>An old copy of the module could not be removed.</strong> '
+            . 'PHP does not own those files, so the console cannot delete them for you. '
+            . 'Please delete ' . (count($left) > 1 ? 'these folders' : 'this folder') . ' on the server:' . $list
+        );
+    }
+
+    /**
+     * The Prompt Box and the returning-customer page build their links from
+     * WHMCS's own System URL — never from the address a request came in on.
+     * Without it they have nowhere to point, so say so.
+     */
+    private function systemUrlNotice(): string
+    {
+        try {
+            if (PromptBox::systemUrl() !== '') {
+                return '';
+            }
+        } catch (\Throwable $e) {
+            return '';
+        }
+        return $this->notice('warning',
+            '<strong>WHMCS has no System URL set.</strong> '
+            . 'The Prompt Box and the page returning customers confirm their prompt on take their address from it. '
+            . 'Set it under <em>System Settings &rarr; General Settings &rarr; WHMCS System URL</em> (an https address).'
+        );
+    }
+
     // ------------------------------------------------------------- admin sso
 
     /**
      * Mint a platform-sso redirect for a service's workspace and send the
      * admin's browser there (Location + exit). Reached from the "Open
      * workspace" link on the admin Service Details tab
-     * (addonmodules.php?module=swarmz&swarmz_action=adminsso&serviceid=N —
-     * WHMCS core already enforces admin auth + addon access control on
-     * addonmodules.php). Key resolution mirrors the hooks: per-service server
+     * (addonmodules.php?module=swarmz&swarmz_action=adminsso&serviceid=N plus
+     * the admin form token — WHMCS core enforces admin auth + addon access
+     * control on addonmodules.php). Key resolution mirrors the hooks: per-service server
      * Password first, addon key as fallback. Only failures return HTML.
      */
     private function renderAdminSso(): string
@@ -1747,6 +1884,20 @@ class Console
         if ($serviceId <= 0) {
             return $back . $title . $this->notice('danger', 'Missing or invalid <code>serviceid</code>.');
         }
+
+        // Signing in to a customer's workspace is an admin's deliberate act:
+        // the request carries WHMCS's admin form token (the service tab's
+        // button adds it). A request without one gets a one-click
+        // confirmation instead of a sign-in.
+        if (!isset($_REQUEST['token']) || (string) $_REQUEST['token'] === '') {
+            return $back . $title
+                . '<form method="post" action="' . $this->esc($this->link(['swarmz_action' => 'adminsso', 'serviceid' => $serviceId])) . '">'
+                . $this->adminFormToken()
+                . '<p class="swz-section-sub">You are about to sign in to the workspace of service #' . (int) $serviceId . ' as its owner.</p>'
+                . '<button type="submit" class="swz-save">Open workspace</button>'
+                . '</form>';
+        }
+        $this->requireAdminToken();
 
         $tenantId = \WHMCS\Module\Server\Swarmz\Helpers::getTenantId($serviceId);
         if ($tenantId === null || $tenantId === '') {
@@ -1776,14 +1927,24 @@ class Console
             $result = $api->postPlatform('platform-sso', \WHMCS\Module\Server\Swarmz\Api::withPortal($body));
             $redirect = isset($result['body']['redirectTo']) ? (string) $result['body']['redirectTo'] : '';
 
-            \WHMCS\Module\Server\Swarmz\Helpers::moduleLog('AdminSSO', $body, $result['body']);
+            // The log entry names the admin who opened the workspace.
+            \WHMCS\Module\Server\Swarmz\Helpers::moduleLog(
+                'AdminSSO',
+                $body + ['admin_id' => isset($_SESSION['adminid']) ? (int) $_SESSION['adminid'] : 0],
+                $result['body']
+            );
 
             if ($redirect !== '' && preg_match('#^https://#i', $redirect)) {
+                header('Referrer-Policy: no-referrer');
+                header('Cache-Control: no-store');
                 header('Location: ' . $redirect);
                 exit;
             }
-            return $back . $title . $this->notice('danger',
-                'The SSO endpoint did not return a redirect URL. See the Module Log entry <code>AdminSSO</code>.'
+            return $back . $title . $this->notice('danger', $redirect === ''
+                ? 'No sign-in link came back for this workspace. Try again in a moment; '
+                    . 'the Module Log entry <code>AdminSSO</code> has the details.'
+                : 'The sign-in link was not opened because it is not an https address. Check the API Base URL '
+                    . 'in the addon settings; the Module Log entry <code>AdminSSO</code> has the details.'
             );
         } catch (\WHMCS\Module\Server\Swarmz\SwarmzApiException $e) {
             $status = $e->getStatusCode();
@@ -1791,6 +1952,15 @@ class Console
                 : ($status === 410 ? 'the workspace was terminated'
                 : ($status === 401 ? 'the API key was rejected'
                 : 'the API returned HTTP ' . (int) $status));
+            \WHMCS\Module\Server\Swarmz\Helpers::moduleLog(
+                'AdminSSO.Refused',
+                [
+                    'service_id' => (int) $serviceId,
+                    'tenant_id'  => $tenantId,
+                    'admin_id'   => isset($_SESSION['adminid']) ? (int) $_SESSION['adminid'] : 0,
+                ],
+                ['status' => (int) $status, 'error' => $e->getErrorCode()]
+            );
             return $back . $title . $this->notice('warning',
                 'Could not sign in to workspace for service #' . (int) $serviceId . ' &mdash; ' . $why . '.'
             );
@@ -1856,7 +2026,7 @@ class Console
                     'name'        => (string) (($p['name'] ?? '') !== '' ? $p['name'] : $code),
                     'credits'     => $pCredits,
                     'cycle'       => (string) ($p['billing_cycle'] ?? 'onetime'),
-                    'description' => (string) ($p['description'] ?? ''),
+                    'description' => trim(strip_tags((string) ($p['description'] ?? ''))),
                     'price_cents' => (int) ($p['price_cents'] ?? 0),
                     'currency'    => (string) ($p['currency'] ?? 'USD'),
                 ];
@@ -1871,9 +2041,7 @@ class Console
         $actionNotices = [];
 
         if ($isPost && isset($_POST['swz_unlink'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $addonId = (int) $_POST['swz_unlink'];
             if ($addonId > 0) {
                 CreditPacks::set($addonId, 0);
@@ -1883,9 +2051,7 @@ class Console
         }
 
         if ($isPost && isset($_POST['swz_link_pack'], $_POST['swz_link_addon'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $code = (string) $_POST['swz_link_pack'];
             $addonId = (int) $_POST['swz_link_addon'];
             if ($addonId > 0 && isset($byCode[$code])) {
@@ -1899,9 +2065,7 @@ class Console
         }
 
         if ($isPost && isset($_POST['swz_create_addon'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $code = (string) $_POST['swz_create_addon'];
             if (isset($byCode[$code])) {
                 $actionNotices[] = $this->createDraftAddonForPack($code, $byCode[$code]);
@@ -1914,9 +2078,7 @@ class Console
         $warnings = [];
         if ($isPost && isset($_POST['swz_packs_save'])) {
             // WHMCS admin CSRF token (belt and braces — validate when available).
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             // Existing state BEFORE applying — needed to keep a mapping whose
             // pack has vanished from the catalog (never silently unmap it).
             $existing = [];
@@ -1933,7 +2095,13 @@ class Console
                 $choice = (string) $choice;
                 if ($choice === 'custom') {
                     // blank / non-numeric / 0 → unmapped
-                    CreditPacks::set($addonId, max(0, (int) ($cust[$addonId] ?? 0)));
+                    $amount = max(0, (int) ($cust[$addonId] ?? 0));
+                    if ($amount > CreditPacks::MAX_CUSTOM_CREDITS) {
+                        $warnings[] = 'Addon #' . $addonId . ': a pack holds at most '
+                            . number_format(CreditPacks::MAX_CUSTOM_CREDITS) . ' credits &mdash; left unchanged.';
+                        continue;
+                    }
+                    CreditPacks::set($addonId, $amount);
                 } elseif (strpos($choice, 'code:') === 0) {
                     $code = substr($choice, 5);
                     $prev = $existing[$addonId] ?? null;
@@ -2235,7 +2403,7 @@ class Console
         return '<select name="swz_pack_map[' . $id . ']" data-swz-addon="' . $id . '" '
             . 'style="max-width:250px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;">'
             . $opts . '</select> '
-            . '<input type="number" min="0" step="1" name="swz_pack_credits[' . $id . ']" '
+            . '<input type="number" min="0" max="' . CreditPacks::MAX_CUSTOM_CREDITS . '" step="1" name="swz_pack_credits[' . $id . ']" '
             . 'value="' . ($isCustom ? (int) $r['credits'] : '') . '" placeholder="credits" '
             . 'style="width:100px;padding:5px 8px;border:1px solid #e5e7eb;border-radius:6px;font-size:13px;'
             . 'text-align:right;' . ($isCustom ? '' : 'display:none;') . '" />';
@@ -2284,7 +2452,7 @@ class Console
             }
             $data = [
                 'name'         => $pack['name'],
-                'description'  => (string) $pack['description'],
+                'description'  => trim(strip_tags((string) $pack['description'])),
                 'billingcycle' => $cycle,
                 'packages'     => implode(',', $pids),
                 'showorder'    => 0, // top-ups are bought later, not at initial checkout
@@ -2457,9 +2625,7 @@ class Console
 
         $saved = '';
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_appearance_save'])) {
-            if (function_exists('check_token')) {
-                check_token('WHMCS.admin.default');
-            }
+            $this->requireAdminToken();
             $theme = strtolower(trim((string) ($_POST['swz_theme'] ?? 'classic')));
             if (!in_array($theme, \WHMCS\Module\Server\Swarmz\Helpers::CLIENT_THEMES, true)) {
                 $theme = 'classic';

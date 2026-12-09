@@ -55,7 +55,7 @@ function swarmz_config()
         'description' => 'Resell Swarmz AI workspaces from WHMCS: see which customer is on which plan and their live credit + cloud usage (your wholesale cost), and configure the host-side presentation that is kept off the Swarmz dashboard. Pairs with the Swarmz provisioning (server) module.',
         'author'      => 'Swarmz Labs',
         'language'    => 'english',
-        'version'     => '1.27.0',
+        'version'     => '1.28.0',
         'fields'      => [
             'API Base URL' => [
                 'FriendlyName' => 'API Base URL',
@@ -134,6 +134,12 @@ function swarmz_upgrade($vars)
     ExistingCustomer::ensureSchema();
     _swarmz_addon_ensureCycleSchema();
     _swarmz_addon_registerBillingPortal();
+    // Remove working folders an earlier in-admin update left beside the module.
+    try {
+        \WHMCS\Module\Addon\Swarmz\Updater::sweepWorkingDirs();
+    } catch (\Throwable $e) {
+        // the console repeats this on its next load
+    }
 }
 
 /**
@@ -209,14 +215,36 @@ function swarmz_output($vars)
     echo $console->render();
 }
 
+/*
+ * One name, two modules. WHMCS calls the provisioning module's client-area
+ * output swarmz_ClientArea() and the Reseller Console addon's client-area
+ * page swarmz_clientarea(); PHP function names ignore case, so that is one
+ * function. Whichever of the two files loads first defines it, and it hands
+ * each call to the module it is meant for: a provisioning call carries the
+ * service ("serviceid"), an addon call does not. Keep this block identical
+ * in modules/servers/swarmz/swarmz.php and modules/addons/swarmz/swarmz.php.
+ */
+if (!function_exists('swarmz_clientarea')) {
+    function swarmz_clientarea($vars)
+    {
+        $vars = is_array($vars) ? $vars : [];
+        $server = function_exists('_swarmz_server_clientArea');
+        $addon = function_exists('_swarmz_addon_clientArea');
+        if ($server && (!$addon || isset($vars['serviceid']))) {
+            return _swarmz_server_clientArea($vars);
+        }
+        return $addon ? _swarmz_addon_clientArea($vars) : [];
+    }
+}
+
 /**
  * Client-area output (v1.26.0) — the workspace chooser at
- * index.php?m=swarmz&a=choose. Reached only when the host's "Existing
- * Customer Workspace" policy is `ask` and a signed-in customer arrives with
- * a storefront prompt (ExistingCustomer::resolve() redirects here). Lists
- * the customer's usable workspaces with one "Build it here" each, plus
- * "Start a new workspace" — both POST with the WHMCS client-area CSRF
- * token and run the same resolver steps the automatic policies do.
+ * index.php?m=swarmz&a=choose (WHMCS reaches it as swarmz_clientarea(),
+ * above). Reached when a signed-in customer arrives
+ * with a storefront prompt (ExistingCustomer::resolve() redirects here).
+ * Shows the prompt and the customer's usable workspaces with one "Build it
+ * here" each, plus "Start a new workspace" — both POST with the WHMCS
+ * client-area form token. Nothing is built or ordered before that click.
  *
  * Unbranded: every string comes from lang/<language>.php (English base).
  * Never throws into the page: a failure renders the list with a message.
@@ -224,7 +252,7 @@ function swarmz_output($vars)
  * @param array $vars
  * @return array
  */
-function swarmz_clientarea($vars)
+function _swarmz_addon_clientArea($vars)
 {
     $clientId = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
     $token = isset($_SESSION[PromptBox::SESSION_KEY]) ? (string) $_SESSION[PromptBox::SESSION_KEY] : '';
@@ -248,17 +276,32 @@ function swarmz_clientarea($vars)
 
     $chooserUrl = ExistingCustomer::chooserUrl();
     $errorMessage = '';
+    // Each form posts a mark of the prompt its page showed. A click acts
+    // only on that prompt: if the session carries another one by then, the
+    // page is shown again with it.
+    $promptMark = $token !== '' ? substr(hash('sha256', 'swz-choose|' . $token), 0, 32) : '';
 
     // ---- Actions (POST + the client area's own CSRF token: the template
     // posts WHMCS's {$token}, exactly as stock client-area forms do) ----
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && isset($_POST['swz_ec_action']) && $clientId > 0) {
         try {
-            if (function_exists('check_token')) {
-                check_token();
+            // No token check available means no action, never an unchecked one.
+            if (!function_exists('check_token')) {
+                throw new \RuntimeException('form token check unavailable');
+            }
+            if (check_token() === false) {
+                throw new \RuntimeException('form token refused');
             }
             $act = (string) $_POST['swz_ec_action'];
             $r = ['action' => 'none'];
-            if ($act === 'open') {
+            $postedMark = isset($_POST['swz_ec_prompt']) ? (string) $_POST['swz_ec_prompt'] : '';
+            if (!hash_equals($promptMark, $postedMark)) {
+                $act = '';
+                $errorMessage = (string) ($L['choose_changed'] ?? 'The prompt on this page has changed. Please check it and click again.');
+            } elseif ($act === 'auto' && $token !== '') {
+                // The first row: the workspace on that row, opened first.
+                $r = ExistingCustomer::confirm($clientId, $token, [], (int) ($_POST['serviceid'] ?? 0));
+            } elseif ($act === 'open' || $act === 'auto') {
                 $r = ExistingCustomer::launchService($clientId, (int) ($_POST['serviceid'] ?? 0), $token);
             } elseif ($act === 'new') {
                 $r = ExistingCustomer::startNew($clientId, $token);
@@ -269,7 +312,9 @@ function swarmz_clientarea($vars)
                 }
                 ExistingCustomer::redirect((string) $r['url']);
             }
-            $errorMessage = (string) ($L['choose_error'] ?? 'That workspace could not be opened just now.');
+            if ($errorMessage === '') {
+                $errorMessage = (string) ($L['choose_error'] ?? 'That workspace could not be opened just now.');
+            }
         } catch (\Throwable $e) {
             $errorMessage = (string) ($L['choose_error'] ?? 'That workspace could not be opened just now.');
         }
@@ -277,10 +322,25 @@ function swarmz_clientarea($vars)
 
     // ---- Listing ----
     $workspaces = [];
-    $promptExcerpt = '';
+    $promptText = '';
+    // With a prompt pending and a deciding policy, the first row's button
+    // goes through confirm() (that workspace first, the policy's next one if
+    // the platform refuses it); with `ask`, every row is a plain pick.
+    $autoFirst = false;
     try {
-        if ($clientId > 0) {
-            $list = ExistingCustomer::orderByPolicy(ExistingCustomer::eligibleServices($clientId), 'recent');
+        $autoFirst = $token !== '' && class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
+            && \WHMCS\Module\Server\Swarmz\Helpers::existingCustomerPolicy() !== 'ask';
+    } catch (\Throwable $e) {
+        $autoFirst = false;
+    }
+    try {
+        // The list is for users of the account who may view its products.
+        $mayList = !class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
+            || \WHMCS\Module\Server\Swarmz\Helpers::sessionUserMay('products');
+        if ($clientId > 0 && $mayList) {
+            // Listed in the order of the host's "Existing Customer Workspace"
+            // setting, so its pick is the first button.
+            $list = ExistingCustomer::chooserList($clientId);
             $launches = class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
                 ? \WHMCS\Module\Server\Swarmz\Helpers::lastLaunchMap(array_map(static function (array $s): int {
                     return (int) $s['id'];
@@ -290,16 +350,15 @@ function swarmz_clientarea($vars)
                 $ws['regdate'] = substr((string) $ws['regdate'], 0, 10);
                 $ws['last_launch'] = isset($launches[(int) $ws['id']]) ? substr((string) $launches[(int) $ws['id']], 0, 10) : '';
                 unset($ws['tenant_id']);
+                $ws['is_first'] = empty($workspaces);
                 $workspaces[] = $ws;
             }
         }
         if ($token !== '') {
             $intent = PromptBox::findIntent($token);
             if ($intent && empty($intent->used_at)) {
-                $p = trim((string) $intent->prompt);
-                $promptExcerpt = function_exists('mb_substr')
-                    ? (mb_substr($p, 0, 160) . (mb_strlen($p) > 160 ? '…' : ''))
-                    : (substr($p, 0, 160) . (strlen($p) > 160 ? '…' : ''));
+                // Shown in full: it is what the customer agrees to build.
+                $promptText = trim((string) $intent->prompt);
             }
         }
     } catch (\Throwable $e) {
@@ -320,8 +379,13 @@ function swarmz_clientarea($vars)
         'vars'         => [
             'L'                 => $L,
             'workspaces'        => $workspaces,
-            'promptExcerpt'     => $promptExcerpt,
+            'promptText'        => $promptText,
+        'promptMark'        => $promptMark,
+        'swzFormToken'      => class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
+                ? \WHMCS\Module\Server\Swarmz\Helpers::formToken()
+                : '',
             'chooserUrl'        => $chooserUrl,
+            'autoFirst'         => $autoFirst,
             'editorButtonLabel' => $editorLabel,
             'errorMessage'      => $errorMessage,
         ],

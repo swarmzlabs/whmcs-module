@@ -22,11 +22,18 @@
  * one-shot per session (see _swarmz_addon_routePrompt):
  *
  *   4. Existing customers keep their prompt — a signed-in client with an
- *      unused session token is sent into a workspace they own (or set up on
- *      the host's Starter Product) by lib/ExistingCustomer.php. Never inside
- *      the cart, never on the chooser page itself, at most 3 tries per token.
+ *      unused session token is sent to the chooser page (or, with no
+ *      workspace and a paid or unset Starter Product, the cart) by
+ *      lib/ExistingCustomer.php; the build starts from their click there.
+ *      Never inside the cart, never on the chooser page itself, never
+ *      with a prompt that came in with a plan for the cart, at most 3
+ *      tries per token.
  *   5. Auto-open after classic checkout — on cart.php?a=complete, when the
  *      order just provisioned an Active workspace, open the editor at once.
+ *
+ * The token reaches the session from a link, so the cart always shows the
+ * prompt it is carrying — in full, with a link that removes it — on the view
+ * cart and checkout pages (_swarmz_addon_cartPromptNotice).
  *
  * Plus daily retention cleanup. Everything is best-effort: a prompt-box
  * failure must never break the cart, checkout, or provisioning.
@@ -53,9 +60,14 @@ use WHMCS\Module\Addon\Swarmz\PromptBox;
  */
 add_hook('ClientAreaPage', 1, function ($vars) {
     try {
-        $token = isset($_REQUEST[PromptBox::CART_PARAM]) ? (string) $_REQUEST[PromptBox::CART_PARAM] : '';
-        if ($token !== '' && preg_match('/^[a-f0-9]{32}$/', $token)) {
-            $_SESSION[PromptBox::SESSION_KEY] = $token;
+        if (isset($_GET[PromptBox::CART_REMOVE_PARAM])) {
+            // The cart's "remove this prompt" link: the session lets go of it.
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+        } else {
+            $token = isset($_REQUEST[PromptBox::CART_PARAM]) ? (string) $_REQUEST[PromptBox::CART_PARAM] : '';
+            if ($token !== '' && preg_match('/^[a-f0-9]{32}$/', $token)) {
+                $_SESSION[PromptBox::SESSION_KEY] = $token;
+            }
         }
     } catch (\Throwable $e) {
         // never break a page render
@@ -74,6 +86,8 @@ add_hook('ClientAreaPage', 1, function ($vars) {
  * each swarmz one (normally exactly one). The session token is cleared after
  * a successful bind so a later unrelated order can't inherit it; the bound
  * service id is kept (v1.26.0) so the order-complete page can open it.
+ * Only a prompt the cart or checkout page has shown in this session is
+ * bound (PromptBox::sessionMayBind).
  */
 add_hook('AfterShoppingCartCheckout', 1, function ($vars) {
     try {
@@ -91,13 +105,14 @@ add_hook('AfterShoppingCartCheckout', 1, function ($vars) {
         $bound = 0;
         foreach ($serviceIds as $sid) {
             $sid = (int) $sid;
-            if ($sid > 0 && _swarmz_addon_isSwarmzService($sid) && PromptBox::bindToService($token, $sid, $orderId)) {
+            if ($sid > 0 && _swarmz_addon_isSwarmzService($sid) && PromptBox::sessionMayBind($token, $sid)
+                && PromptBox::bindToService($token, $sid, $orderId)) {
                 $bound = $sid;
                 break; // one prompt → one workspace
             }
         }
         if ($bound > 0) {
-            unset($_SESSION[PromptBox::SESSION_KEY]);
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
             $_SESSION[PromptBox::SESSION_SERVICE_KEY] = $bound;
         }
     } catch (\Throwable $e) {
@@ -109,7 +124,8 @@ add_hook('AfterShoppingCartCheckout', 1, function ($vars) {
  * Belt-and-braces binder: runs immediately before any module Create. If the
  * checkout hook hasn't bound the session token yet (instant-activation
  * free products can provision inside the checkout request), bind it now so
- * CreateAccount's pendingPromptForService() lookup finds it.
+ * CreateAccount's pendingPromptForService() lookup finds it. Same rule as
+ * above, and only for a service the signed-in client has just ordered.
  */
 add_hook('PreModuleCreate', 1, function ($vars) {
     try {
@@ -122,13 +138,87 @@ add_hook('PreModuleCreate', 1, function ($vars) {
         if ($serviceId <= 0 && isset($vars['serviceid'])) {
             $serviceId = (int) $vars['serviceid'];
         }
-        if ($serviceId > 0 && _swarmz_addon_isSwarmzService($serviceId) && PromptBox::bindToService($token, $serviceId)) {
-            unset($_SESSION[PromptBox::SESSION_KEY]);
+        if ($serviceId > 0 && _swarmz_addon_isSwarmzService($serviceId) && PromptBox::sessionMayBind($token, $serviceId, true)
+            && PromptBox::bindToService($token, $serviceId)) {
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
             $_SESSION[PromptBox::SESSION_SERVICE_KEY] = $serviceId;
         }
     } catch (\Throwable $e) {
         // never break provisioning
     }
+});
+
+/**
+ * The cart shows the prompt it is carrying, in full, with a link that takes
+ * it off the order — on the view-cart and the checkout page, whenever the
+ * cart holds a Swarmz product. A prompt reaches the session from a link
+ * (?swzp=…), so the customer always sees what their new workspace will
+ * start building before they place the order.
+ */
+function _swarmz_addon_cartPromptNotice(): string
+{
+    try {
+        if (isset($_GET[PromptBox::CART_REMOVE_PARAM])) {
+            // The "remove this prompt" link was just followed. WHMCS runs the
+            // cart's output hooks before ClientAreaPage (which lets go of the
+            // prompt too), so this page already renders without it.
+            unset($_SESSION[PromptBox::SESSION_KEY], $_SESSION[PromptBox::SESSION_SHOWN_KEY]);
+            return '';
+        }
+        $token = isset($_SESSION[PromptBox::SESSION_KEY]) ? (string) $_SESSION[PromptBox::SESSION_KEY] : '';
+        if ($token === '' || !preg_match('/^[a-f0-9]{32}$/', $token)) {
+            return '';
+        }
+        $products = isset($_SESSION['cart']['products']) && is_array($_SESSION['cart']['products'])
+            ? $_SESSION['cart']['products']
+            : [];
+        // Shown when the cart holds a Swarmz product — and when the session
+        // does not say what the cart holds.
+        $inCart = empty($products);
+        foreach ($products as $item) {
+            if (is_array($item) && isset($item['pid']) && PromptBox::isSwarmzProduct((int) $item['pid'])) {
+                $inCart = true;
+                break;
+            }
+        }
+        if (!$inCart) {
+            return '';
+        }
+        $intent = PromptBox::findIntent($token);
+        if (!$intent || !empty($intent->used_at)) {
+            return '';
+        }
+        // English base, overlaid with the visitor's language when the addon
+        // ships a file for it (a plain language name — nothing else is read).
+        $_ADDONLANG = [];
+        include __DIR__ . '/lang/english.php';
+        $language = isset($_SESSION['Language']) ? strtolower((string) $_SESSION['Language']) : '';
+        if ($language !== '' && $language !== 'english' && preg_match('/^[a-z0-9_-]{1,40}$/', $language)
+            && is_file(__DIR__ . '/lang/' . $language . '.php')) {
+            include __DIR__ . '/lang/' . $language . '.php';
+        }
+        $html = PromptBox::cartNoticeHtml(
+            (string) $intent->prompt,
+            (string) ($_ADDONLANG['cart_prompt_title'] ?? 'Your new workspace will start by building this:'),
+            (string) ($_ADDONLANG['cart_prompt_remove'] ?? 'Remove this prompt'),
+            'cart.php?a=view&' . PromptBox::CART_REMOVE_PARAM . '=1'
+        );
+        if ($html !== '') {
+            // The order carries the prompt this page has shown, and no other.
+            $_SESSION[PromptBox::SESSION_SHOWN_KEY] = $token;
+        }
+        return $html;
+    } catch (\Throwable $e) {
+        return ''; // never break the cart
+    }
+}
+
+add_hook('ShoppingCartViewCartOutput', 1, function ($vars) {
+    return _swarmz_addon_cartPromptNotice();
+});
+
+add_hook('ShoppingCartCheckoutOutput', 1, function ($vars) {
+    return _swarmz_addon_cartPromptNotice();
 });
 
 /** Daily retention cleanup for stored prompt intents + routing diagnostics. */
@@ -156,7 +246,9 @@ add_hook('DailyCronJob', 2, function ($vars) {
  *                          provisioned (one shot: the session's bound
  *                          service id is dropped whatever happens).
  *   any other cart page  → nothing: the cart owns the checkout flow.
- *   the chooser page     → nothing: it is the `ask` policy's destination.
+ *   the chooser page     → nothing: it is where the customer confirms.
+ *   a prompt that came in with a plan for the cart
+ *                        → nothing: it belongs to the cart.
  *   everywhere else      → ExistingCustomer::resolve() with the session
  *                          token, at most MAX_ATTEMPTS times per token and
  *                          never again after a redirect/chooser outcome.
@@ -224,6 +316,10 @@ function _swarmz_addon_routePrompt(array $vars): void
     }
     if (isset($_REQUEST['m']) && (string) $_REQUEST['m'] === 'swarmz') {
         return; // the chooser page (index.php?m=swarmz) handles the token itself
+    }
+    $cartToken = isset($_SESSION[PromptBox::SESSION_CART_KEY]) ? (string) $_SESSION[PromptBox::SESSION_CART_KEY] : '';
+    if (PromptBox::ridesWithCart($token, $cartToken)) {
+        return; // the customer put a plan in the cart with this prompt: it belongs to the cart
     }
     $state = isset($_SESSION[ExistingCustomer::SESSION_STATE_KEY]) && is_array($_SESSION[ExistingCustomer::SESSION_STATE_KEY])
         ? $_SESSION[ExistingCustomer::SESSION_STATE_KEY]

@@ -60,7 +60,7 @@ return [
     'chip_monthly' => 'Mensile',
     'no_packs' => 'Al momento non ci sono pacchetti disponibili.',
     'close' => 'Chiudi',
-    'usage_error' => 'Impossibile aggiornare l’utilizzo in questo momento:',
+    'usage_error' => 'Impossibile aggiornare l’utilizzo in questo momento.',
     'need_help' => 'Serve aiuto?',
     'contact_support' => 'Contatta l’assistenza',
     'no_pools' => 'Questo piano non include crediti.',

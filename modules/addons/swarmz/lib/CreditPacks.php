@@ -33,6 +33,9 @@ class CreditPacks
     /** Mapping table: one row per WHMCS addon definition that grants credits. */
     const TABLE = 'mod_swarmz_credit_packs';
 
+    /** The most credits a hand-typed ("Custom amount") pack can hold. */
+    const MAX_CUSTOM_CREDITS = 1000000;
+
     /** Create the mapping table (idempotent; safe on every activate/upgrade). */
     public static function ensureSchema(): void
     {
@@ -149,6 +152,11 @@ class CreditPacks
     {
         if ($addonId <= 0 || !self::schemaReady()) {
             return;
+        }
+        // A hand-typed amount is held to the ceiling; an amount that comes
+        // with a pack code is the platform's own.
+        if (($packCode === null || $packCode === '') && $credits > self::MAX_CUSTOM_CREDITS) {
+            $credits = self::MAX_CUSTOM_CREDITS;
         }
         $now = date('Y-m-d H:i:s');
         try {

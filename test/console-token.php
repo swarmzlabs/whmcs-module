@@ -55,6 +55,7 @@ namespace {
     {
     }
 
+    require_once __DIR__ . '/../modules/addons/swarmz/lib/CreditPacks.php';
     require_once __DIR__ . '/../modules/addons/swarmz/lib/Console.php';
 
     $failed = 0;

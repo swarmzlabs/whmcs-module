@@ -450,8 +450,11 @@ namespace {
     // -------------------------------------------------------------------
     // Fixtures.
     // -------------------------------------------------------------------
-    const PID_MONTHLY = 12;   // tblproducts.paytype = recurring → billingcycle 'monthly'
+    const PID_MONTHLY = 12;   // tblproducts.paytype = recurring at 0.00 → billingcycle 'monthly'
     const PID_FREE = 13;      // tblproducts.paytype = free      → billingcycle 'free'
+    const PID_PAID = 14;      // recurring with a price → never set up on the spot
+    const PID_RETIRED = 15;   // free, but retired
+    const PID_SOLD_OUT = 16;  // free, stock control on, none left
     const PID_NOT_SWARMZ = 99; // a real product, but not this module's
 
     /** Reset the fake DB to a fresh, express-enabled baseline. */
@@ -481,8 +484,16 @@ namespace {
         Capsule::$store['tblproducts'] = [
             ['id' => PID_MONTHLY, 'servertype' => 'swarmz', 'paytype' => 'recurring'],
             ['id' => PID_FREE, 'servertype' => 'swarmz', 'paytype' => 'free'],
+            ['id' => PID_PAID, 'servertype' => 'swarmz', 'paytype' => 'recurring'],
+            ['id' => PID_RETIRED, 'servertype' => 'swarmz', 'paytype' => 'free', 'retired' => 1],
+            ['id' => PID_SOLD_OUT, 'servertype' => 'swarmz', 'paytype' => 'free', 'stockcontrol' => 'on', 'qty' => 0],
             ['id' => PID_NOT_SWARMZ, 'servertype' => 'cpanel', 'paytype' => 'recurring'],
         ];
+        Capsule::$store['tblpricing'] = [
+            ['type' => 'product', 'relid' => PID_MONTHLY, 'currency' => 1, 'monthly' => '0.00', 'msetupfee' => '0.00'],
+            ['type' => 'product', 'relid' => PID_PAID, 'currency' => 1, 'monthly' => '19.00', 'msetupfee' => '0.00'],
+        ];
+        Capsule::$store['tblcurrencies'] = [['id' => 1, 'default' => 1]];
         Capsule::$store['tblpaymentgateways'] = [
             ['gateway' => 'teststripe', 'setting' => 'name', 'value' => 'Card', 'order' => 1],
         ];
@@ -709,6 +720,141 @@ namespace {
     seed();
     $result = ExpressSignup::run(baseInput(['pid' => PID_NOT_SWARMZ]), makeCtx(new Recorder(), []));
     $check('validate.unknownProduct', ($result['error'] ?? '') === 'unknown_product', var_export($result, true));
+
+    // A product with a price is never set up on the spot: the answer sends
+    // the visitor to the normal checkout, before anything is created.
+    seed();
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_PAID, 'ip' => '203.0.113.77']), makeCtx($rec, []));
+    $check('paid.checkoutRequired', ($result['error'] ?? '') === 'checkout_required', var_export($result, true));
+    $check('paid.noAccountNoOrder', count($rec->calls) === 0, json_encode($rec->events));
+    $check('paid.noIntentStored', count(Capsule::$store[PromptBox::TABLE] ?? []) === 0);
+    $check('paid.httpStatus', (ExpressSignup::HTTP_STATUS['checkout_required'] ?? 0) === 422);
+
+    // "Free" means the whole order comes to nothing: a free product with a
+    // priced configurable option goes to checkout as well.
+    seed();
+    Capsule::$store['tblproductconfiglinks'][] = ['gid' => 3, 'pid' => PID_MONTHLY];
+    Capsule::$store['tblproductconfigoptions'][] = ['id' => 31, 'gid' => 3];
+    Capsule::$store['tblproductconfigoptionssub'][] = ['id' => 311, 'configid' => 31];
+    Capsule::$store['tblpricing'][] = ['type' => 'configoptions', 'relid' => 311, 'currency' => 1, 'monthly' => '5.00', 'msetupfee' => '0.00'];
+    $check('options.pricedOptionIsNotFree', ExpressSignup::hasPricedOptions(PID_MONTHLY) === true && ExpressSignup::isFreeProduct(PID_MONTHLY) === false);
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_MONTHLY, 'ip' => '203.0.113.78']), makeCtx($rec, []));
+    $check('options.checkoutRequired', ($result['error'] ?? '') === 'checkout_required' && count($rec->calls) === 0, var_export($result, true));
+    seed();
+    Capsule::$store['tblproductconfiglinks'][] = ['gid' => 4, 'pid' => PID_MONTHLY];
+    Capsule::$store['tblproductconfigoptions'][] = ['id' => 41, 'gid' => 4];
+    Capsule::$store['tblproductconfigoptionssub'][] = ['id' => 411, 'configid' => 41];
+    Capsule::$store['tblpricing'][] = ['type' => 'configoptions', 'relid' => 411, 'currency' => 1, 'monthly' => '0.00', 'msetupfee' => '0.00'];
+    $check('options.freeOptionStaysFree', ExpressSignup::hasPricedOptions(PID_MONTHLY) === false && ExpressSignup::isFreeProduct(PID_MONTHLY) === true);
+
+    // The order itself is checked too: one that carries a charge is
+    // cancelled and never accepted.
+    seed();
+    Capsule::$store['tblinvoices'][] = ['id' => 66, 'total' => '7.00'];
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['ip' => '203.0.113.79']), makeCtx($rec, [
+        'GetClientsDetails' => ['result' => 'error', 'message' => 'Client Not Found'],
+        'AddClient'         => ['result' => 'success', 'clientid' => 560],
+        'AddOrder'          => ['result' => 'success', 'orderid' => 950, 'invoiceid' => 66, 'productids' => '790'],
+    ]));
+    $actions = array_map(function ($c) { return $c['action']; }, $rec->calls);
+    $check('charged.checkoutRequired', ($result['error'] ?? '') === 'checkout_required', var_export($result, true));
+    $check('charged.cancelledNeverAccepted', in_array('CancelOrder', $actions, true) && !in_array('AcceptOrder', $actions, true), json_encode($actions));
+
+    // The cart's prompt block: the whole prompt, escaped.
+    $html = PromptBox::cartNoticeHtml("Build <script>alert(1)</script> a shop\nwith \"quotes\"", 'Title & more', 'Remove', 'cart.php?a=view&swzp_remove=1');
+    $check('cartNotice.escaped', strpos($html, '<script>') === false && strpos($html, '&lt;script&gt;alert(1)&lt;/script&gt;') !== false && strpos($html, 'Title &amp; more') !== false);
+    $check('cartNotice.wholePromptAndRemoveLink', strpos($html, 'with &quot;quotes&quot;') !== false && strpos($html, 'href="cart.php?a=view&amp;swzp_remove=1"') !== false);
+    $check('cartNotice.emptyPromptNoBlock', PromptBox::cartNoticeHtml('  ', 'T', 'R', 'x') === '');
+
+    seed();
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_RETIRED]), makeCtx($rec, []));
+    $check('retired.unknownProduct', ($result['error'] ?? '') === 'unknown_product' && count($rec->calls) === 0, var_export($result, true));
+
+    seed();
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_SOLD_OUT]), makeCtx($rec, []));
+    $check('soldOut.unknownProduct', ($result['error'] ?? '') === 'unknown_product' && count($rec->calls) === 0, var_export($result, true));
+
+    seed();
+    $pids = ExpressSignup::expressProductIds();
+    sort($pids);
+    $check('expressProductIds.freeAndOrderableOnly', $pids === [PID_MONTHLY, PID_FREE], json_encode($pids));
+
+    // The store's own choice of plans that skip the cart and checkout.
+    $H = '\\WHMCS\\Module\\Server\\Swarmz\\Helpers';
+    $choose = function (string $value): void {
+        seed();
+        Capsule::$store['tbladdonmodules'][] = ['module' => 'swarmz', 'setting' => 'Express Products', 'value' => $value];
+    };
+    seed();
+    $check('plans.neverSavedMeansEveryFreePlan', $H::expressProductChoice() === null
+        && ExpressSignup::isExpressProduct(PID_FREE) && ExpressSignup::isExpressProduct(PID_MONTHLY));
+
+    $choose((string) PID_FREE);
+    $check('plans.onlyTheChosenPlan', $H::expressProductChoice() === [PID_FREE]
+        && ExpressSignup::expressProductIds() === [PID_FREE]
+        && ExpressSignup::isExpressProduct(PID_FREE) && !ExpressSignup::isExpressProduct(PID_MONTHLY));
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_MONTHLY]), makeCtx($rec, []));
+    $check('plans.freeButNotChosenGoesToCart', ($result['error'] ?? '') === 'checkout_required' && count($rec->calls) === 0, var_export($result, true));
+    seedTenant(777, 'tenant-abc-123');
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_FREE]), makeCtx($rec, [
+        'GetClientsDetails' => ['result' => 'error', 'message' => 'Client Not Found'],
+        'AddClient'         => ['result' => 'success', 'clientid' => 501],
+        'AddOrder'          => ['result' => 'success', 'orderid' => 900, 'invoiceid' => 0, 'productids' => '777'],
+        'AcceptOrder'       => ['result' => 'success'],
+    ]));
+    $check('plans.chosenPlanSignsUp', ($result['ok'] ?? false) === true, var_export($result, true));
+
+    $choose('');
+    $check('plans.savedEmptyMeansNone', $H::expressProductChoice() === [] && ExpressSignup::expressProductIds() === []);
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_FREE]), makeCtx($rec, []));
+    $check('plans.noneChosenGoesToCart', ($result['error'] ?? '') === 'checkout_required' && count($rec->calls) === 0, var_export($result, true));
+
+    // A plan with a price is never one, whatever the saved list says.
+    $choose(PID_PAID . ', ' . PID_FREE . ',abc,-3,' . PID_FREE);
+    $check('plans.listIsCleaned', $H::expressProductChoice() === [PID_PAID, PID_FREE], json_encode($H::expressProductChoice()));
+    $check('plans.pricedPlanNeverSkipsTheCart', !ExpressSignup::isExpressProduct(PID_PAID) && ExpressSignup::expressProductIds() === [PID_FREE]);
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(['pid' => PID_PAID]), makeCtx($rec, []));
+    $check('plans.pricedPlanGoesToCart', ($result['error'] ?? '') === 'checkout_required' && count($rec->calls) === 0, var_export($result, true));
+
+    // A chosen plan that is retired or sold out is not offered either.
+    $choose(PID_RETIRED . ',' . PID_SOLD_OUT);
+    $check('plans.notOnSaleNotOffered', ExpressSignup::expressProductIds() === []);
+
+    // WHMCS's own "Allow Client Registration" switch closes this form too.
+    seed();
+    Capsule::$store['tblconfiguration'][] = ['setting' => 'AllowClientRegister', 'value' => ''];
+    $rec = new Recorder();
+    $result = ExpressSignup::run(baseInput(), makeCtx($rec, []));
+    $check('registrationOff.disabled', ($result['error'] ?? '') === 'express_disabled' && count($rec->calls) === 0, var_export($result, true));
+    seed();
+    Capsule::$store['tblconfiguration'][] = ['setting' => 'AllowClientRegister', 'value' => 'on'];
+    $check('registrationOn.allowed', ExpressSignup::clientRegistrationAllowed() === true);
+    seed();
+    $check('registrationUnset.allowed', ExpressSignup::clientRegistrationAllowed() === true);
+
+    // The address the limits count: IPv4 as it is, IPv6 by its /64.
+    $check('rateKey.v4', PromptBox::rateKey('203.0.113.7') === '203.0.113.7');
+    $check('rateKey.v6SameNetworkSameKey', PromptBox::rateKey('2001:db8:1:2:aaaa:bbbb:cccc:dddd') === PromptBox::rateKey('2001:db8:1:2::1'));
+    $check('rateKey.v6Shape', PromptBox::rateKey('2001:db8:1:2::1') === '2001:db8:1:2::/64', PromptBox::rateKey('2001:db8:1:2::1'));
+    $check('rateKey.v6OtherNetworkDiffers', PromptBox::rateKey('2001:db8:1:3::1') !== PromptBox::rateKey('2001:db8:1:2::1'));
+    $check('rateKey.mappedV4', PromptBox::rateKey('::ffff:203.0.113.7') === '203.0.113.7', PromptBox::rateKey('::ffff:203.0.113.7'));
+    $check('rateKey.garbageUnchanged', PromptBox::rateKey('not-an-ip') === 'not-an-ip' && PromptBox::rateKey('') === '');
+
+    // SystemURL is the only source of the shop's address.
+    seed();
+    Capsule::$store['tblconfiguration'] = [];
+    $_SERVER['HTTP_HOST'] = 'other.example.invalid';
+    $check('systemUrl.neverFromHostHeader', strpos(PromptBox::systemUrl(), 'other.example.invalid') === false, PromptBox::systemUrl());
+    unset($_SERVER['HTTP_HOST']);
 
     // Password ceiling — an over-long blob is rejected before any live call.
     seed();

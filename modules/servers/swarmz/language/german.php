@@ -60,7 +60,7 @@ return [
     'chip_monthly' => 'Monatlich',
     'no_packs' => 'Derzeit sind keine Pakete verfügbar.',
     'close' => 'Schließen',
-    'usage_error' => 'Die Nutzung konnte gerade nicht aktualisiert werden:',
+    'usage_error' => 'Die Nutzung konnte gerade nicht aktualisiert werden.',
     'need_help' => 'Brauchen Sie Hilfe?',
     'contact_support' => 'Support kontaktieren',
     'no_pools' => 'In diesem Tarif ist kein Guthaben enthalten.',
