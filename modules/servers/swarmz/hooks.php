@@ -81,6 +81,18 @@ add_hook('DailyCronJob', 1, function ($vars) {
 });
 
 /**
+ * A customer who logs out of the client area is no longer "known" on that
+ * browser for the upgrade link (Helpers::issueReturnProof()): the next
+ * upgrade click from the editor asks for the login.
+ */
+add_hook('ClientLogout', 1, function ($vars) {
+    Helpers::forgetReturnProof();
+});
+add_hook('UserLogout', 1, function ($vars) {
+    Helpers::forgetReturnProof();
+});
+
+/**
  * Renewal → roll the credit cycle.
  *
  * WHMCS has no server-module "renewal" hook, so we hook InvoicePaid: when an
@@ -188,7 +200,7 @@ function _swarmz_cron_reconcile(): void
     // Build an API client from the addon-stored key/base-url (the cron has no
     // per-service $params bag with a server Password, so we read the host-wide
     // key the Reseller Console stores). If no key is configured, bail quietly.
-    $apiKey = trim((string) Helpers::addonSetting('API Key', ''));
+    $apiKey = Helpers::addonApiKey();
     if ($apiKey === '') {
         _swarmz_hookLog('DailyCronJob.NoKey', [], ['note' => 'No API key configured in the Reseller Console addon; skipping.']);
         return;
@@ -246,7 +258,7 @@ function _swarmz_cron_reconcile(): void
     // ── 3. Optional: nudge swarmz's meter cron, IF the host gave us a secret. ─
     // Not callable with the platform key (X-Cron-Secret auth) — only fires when
     // a "Meter Cron Secret" is set in the addon. Pure best-effort.
-    $meterSecret = trim((string) Helpers::addonSetting('Meter Cron Secret', ''));
+    $meterSecret = Helpers::protectedSetting('Meter Cron Secret');
     if ($meterSecret !== '') {
         _swarmz_cron_nudgeMeterCron($baseUrl, $meterSecret);
     }
@@ -454,7 +466,7 @@ function _swarmz_cron_refreshInvoiceServices(int $invoiceId): void
         return;
     }
 
-    $apiKey = trim((string) Helpers::addonSetting('API Key', ''));
+    $apiKey = Helpers::addonApiKey();
     $baseUrl = trim((string) Helpers::addonSetting('API Base URL', ''));
     $baseUrl = $baseUrl !== '' ? rtrim($baseUrl, '/') : Helpers::DEFAULT_API_BASE_URL;
 

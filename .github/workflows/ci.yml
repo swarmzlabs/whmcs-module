@@ -40,3 +40,4 @@ jobs:
           php test/setup-checklist.php
           php test/settings-clean.php
           php test/lifecycle-messages.php
+          php test/sites-and-signature.php

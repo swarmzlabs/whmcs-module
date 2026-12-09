@@ -5,6 +5,59 @@ All notable changes to this WHMCS module are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.30.0] - 2026-12-09
+
+### Changed
+- **The upgrade link signs a customer in only on a browser this WHMCS
+  already knows.** When a customer opens the editor from the client area, or
+  finishes the sign-up without checkout, their browser is remembered for
+  that account for 30 days. Picking a plan in the editor then lands them on
+  WHMCS's upgrade page signed in, as before. On any other browser WHMCS asks
+  for the login first. The browser is forgotten at once when the customer
+  logs out of the client area on it, when a password of the account changes,
+  or when a user is added to or removed from the account. The link works
+  only for an active or suspended service of a Swarmz product whose saved
+  workspace is the one the link was made for.
+- **The API key and the meter cron secret are stored encrypted**, with
+  WHMCS's own encryption (the one it uses for a server's password). A value
+  saved by an earlier version, or typed on the Configure screen, is
+  encrypted the next time the Reseller Console is opened, and at the latest
+  with the next daily cron run; nothing has to be entered again. (If you
+  ever go back to 1.29.0 or older, enter the API key again.)
+- **Updates are checked against the publisher's signature.** Besides the
+  SHA-256 that GitHub publishes, every release now carries a signature of
+  its ZIP made with the publisher's release key, which is not kept on
+  GitHub. The matching public key is built into the module, and a release
+  without a valid signature is not installed. The updater also refuses an
+  archive that does not hold the announced version, or not a newer one than
+  is installed. This needs PHP's OpenSSL extension; the Updates page says so
+  when it is missing.
+- **Sign-up without checkout answers only your own websites.** Always
+  allowed: your WHMCS address and the domain it sits under, with or without
+  www. Any other website that carries the box is listed on the Prompt Box
+  page under "Websites that show the box". On a page of a website that is
+  not listed the box works as with the switch off, so visitors go through
+  the cart, and the console names that website so you can add it if it is
+  yours. **If your box sits on a website with another domain than your
+  WHMCS, add that website after updating.**
+- **Both module folders have to be of the same version.** While they are
+  not, as after a partial upload, the console shows only its Updates page
+  and the sign-up without checkout stays off.
+- **A ceiling on sign-ups per hour for all visitors together** (60 unless
+  you change it on the Prompt Box page), next to the 10 per visitor. Above
+  it, visitors go through the cart until the hour has passed.
+- **A hidden free plan skips the cart only when you tick it.** A store that
+  never saved its list of plans had every free plan ticked; that now means
+  every free plan that is not hidden.
+- **The cart reports that it showed the prompt.** An order takes a prompt
+  along only after the cart or checkout page has reported that the block
+  with the prompt is on screen. With an order form that does not print that
+  block, the customer is asked on the confirmation page after the order
+  instead.
+- **The confirmation page says where its text came from, and can discard
+  it.** Under the prompt it now reads "This text came with the link that
+  brought you here", with a "Not yours? Discard it" button.
+
 ## [1.29.0] - 2026-12-09
 
 ### Changed

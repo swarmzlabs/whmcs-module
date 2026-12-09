@@ -14,24 +14,33 @@
  *      API key). The platform answers with the workspace's service reference
  *      ("whmcs:<serviceid>") only if the intent is valid, unexpired, unused,
  *      and was minted for THIS platform account — anything else is a 404.
- *   3. We look up the service → owning client, mint a WHMCS single sign-on
- *      token (`CreateSsoToken`, WHMCS 7.10+) with a custom redirect to
- *      `upgrade.php?type=package&id=<serviceid>`, and 302 the browser to it.
+ *   3. We look up the service → owning client. The service has to be a
+ *      Swarmz product of this WHMCS, active or suspended, and its saved
+ *      workspace has to be the one the platform names. Then the browser is
+ *      sent to `upgrade.php?type=package&id=<serviceid>`.
  *      v1.25.0: when the intent names a plan this install sells (the platform
  *      returns `plan_code`), the redirect carries `step=2&pid=<product>&
  *      billingcycle=<cycle>` — exactly what the stock "Choose Product" form
  *      posts — so the customer lands on WHMCS's checkout step for that
  *      product, not the product list (Helpers::resolveUpgradeTarget).
- *      If `CreateSsoToken` is unavailable/refused we 302 to the service's
- *      client-area page instead — WHMCS prompts for login and continues.
+ *
+ * Who is signed in. The platform's answer alone never signs anyone in. A
+ * browser is signed in from this link (`CreateSsoToken`, WHMCS 7.10+) only
+ * when ALL of this holds:
+ *   - it carries the proof this WHMCS gave it when the customer was signed in
+ *     to that same account here (opening the editor from the client area, or
+ *     finishing the on-the-spot sign-up) — Helpers::hasReturnProof(). The
+ *     proof ends after 30 days, and at once when a password of the account
+ *     changes or a user is added or removed;
+ *   - it has no WHMCS login of any kind right now;
+ *   - the account has a single login.
+ * In every other case the visitor is sent on as whoever they already are,
+ * or to WHMCS's own login page, which continues to the upgrade page.
  *
  * This file never receives, stores or returns WHMCS credentials. An intent
  * works once, within two minutes, for the service it was minted for, via an
  * API exchange bound to this install's own key. The sign-on token is WHMCS's
- * own one-minute, single-use token, and it is only requested for a browser
- * that has no WHMCS session, on an account with a single login — in every
- * other case the visitor is sent on as whoever they already are (or to
- * WHMCS's own login).
+ * own one-minute, single-use token.
  *
  * @copyright Swarmz Labs Ltd.
  * @license MIT
@@ -110,15 +119,30 @@ if ($statusCode < 200 || $statusCode >= 300 || !preg_match('/^whmcs:(\d+)$/', $e
 }
 $serviceId = (int) $m[1];
 
-// 2) Resolve the service → owning client. Only active/suspended services can
-//    upgrade; anything else goes to the client area.
+// 2) Resolve the service → owning client. What the platform names is
+//    checked against this WHMCS's own records before anything else happens:
+//    it has to be a service of a Swarmz product, active or suspended, whose
+//    saved workspace is the one the platform says the link was made for.
 try {
-    $service = Capsule::table('tblhosting')->where('id', $serviceId)->first(['id', 'userid', 'domainstatus']);
+    $service = Capsule::table('tblhosting as h')
+        ->join('tblproducts as p', 'p.id', '=', 'h.packageid')
+        ->where('h.id', $serviceId)
+        ->where('p.servertype', 'swarmz')
+        ->first(['h.id', 'h.userid', 'h.domainstatus']);
 } catch (\Throwable $e) {
     $service = null;
 }
 if (!$service || (int) $service->userid <= 0) {
     $fail(404, 'We could not find the service for this upgrade link.');
+}
+if (!in_array((string) $service->domainstatus, ['Active', 'Suspended'], true)) {
+    $fail(404, 'This service cannot be upgraded right now. Please contact support.');
+}
+$workspaceId = isset($body['workspace_id']) && is_string($body['workspace_id']) ? trim($body['workspace_id']) : '';
+$savedWorkspaceId = trim((string) \WHMCS\Module\Server\Swarmz\Helpers::getTenantId($serviceId));
+if ($workspaceId === '' || $savedWorkspaceId === '' || !hash_equals($savedWorkspaceId, $workspaceId)) {
+    \WHMCS\Module\Server\Swarmz\Helpers::moduleLog('UpgradeIntent', ['service_id' => $serviceId], ['note' => 'the workspace named for this link is not the one saved on the service']);
+    $fail(404, 'This upgrade link has expired. Please open the plan picker again from your editor.');
 }
 $clientId = (int) $service->userid;
 
@@ -159,7 +183,9 @@ $redirect = '';
 //  - not signed in, and the account has more than one user → the plain
 //    service link: WHMCS asks them to sign in as themselves.
 // Only a browser with no WHMCS login of any kind (client, user or admin),
-// for an account with a single login, is signed in from here.
+// for an account with a single login, is signed in from here — and only
+// when it carries the proof this WHMCS gave it while the customer was signed
+// in to this same account here. What the platform answered is never enough.
 $sessionClientId = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
 if ($sessionClientId > 0 && $sessionClientId === $clientId) {
     header('Location: ' . $abs($upgradePath), true, 302);
@@ -167,7 +193,9 @@ if ($sessionClientId > 0 && $sessionClientId === $clientId) {
 }
 $signIn = $sessionClientId === 0
     && \WHMCS\Module\Server\Swarmz\Helpers::browserHasNoLogin()
-    && !\WHMCS\Module\Server\Swarmz\Helpers::clientHasSeveralUsers($clientId);
+    && !\WHMCS\Module\Server\Swarmz\Helpers::clientHasSeveralUsers($clientId)
+    && method_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers', 'hasReturnProof')
+    && \WHMCS\Module\Server\Swarmz\Helpers::hasReturnProof($clientId);
 try {
     if (!$signIn) {
         throw new \RuntimeException('no sign-in from this link for this session');

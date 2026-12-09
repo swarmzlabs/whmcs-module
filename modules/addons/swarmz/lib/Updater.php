@@ -15,6 +15,14 @@
  *      input or any other channel.
  *   2. INTEGRITY. GitHub publishes a SHA-256 digest per release asset; the
  *      downloaded ZIP must match it exactly. No digest → no update.
+ *   2b. PUBLISHER'S SIGNATURE. Every release carries a signature of its ZIP
+ *      made with the publisher's release key, which is kept off GitHub. It
+ *      is checked against the public key built into this file
+ *      (self::releaseKeys()). No signature, or one that does not verify →
+ *      no update. What GitHub serves is therefore never enough on its own.
+ *   2c. NEWER ONLY. The version inside the archive must be the one the
+ *      release announces, and higher than the installed one. Checked
+ *      before the backup is made.
  *   3. PATH ALLOWLIST. Every ZIP entry must live under
  *      modules/servers/swarmz/ or modules/addons/swarmz/ with no `..` and no
  *      absolute paths. One bad entry aborts the whole update before any file
@@ -65,6 +73,82 @@ class Updater
 
     /** The two directories a release may write into (relative to WHMCS root). */
     const ALLOWED_PREFIXES = ['modules/servers/swarmz/', 'modules/addons/swarmz/'];
+
+    /** Hard cap on a release's signature file (the real one is about 500 bytes). */
+    const MAX_SIG_BYTES = 4096;
+
+    /**
+     * The publisher's public release keys (PEM). A release installs only when
+     * its ZIP carries a signature one of these verifies. The matching private
+     * keys never touch GitHub. More than one entry exists only while a key is
+     * being replaced.
+     *
+     * @return string[]
+     */
+    public static function releaseKeys(): array
+    {
+        return [
+            '-----BEGIN PUBLIC KEY-----' . "\n"
+            . 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA1PgSe6XBfZFEbeKaxYsQ' . "\n"
+            . 'BVINmdc5LFzzY07dbZ0E2nhCOGEs5uQPLw3tDXuIxj6H3g9QoutbyX3O9aw1BPU4' . "\n"
+            . 'GlxyvoxY31+4GQ+44fncnqS3KjIL2/htsUFmGudcbAxhivdiKCERYBnpUPBR7urT' . "\n"
+            . 'ACDONi48x3J1cPCM1XXpvhXg7bZNWbwGH+/DXmXsJWlQO4mCTzFyKIc7r8oQ9XwL' . "\n"
+            . 'gPjZ+YmWjMEwezuL8Wij8cKJoRfx2dpm0TqBSKnp+nQUzTvROBI7jzpjj/xrrHo9' . "\n"
+            . 'XpzjHpKfU7Q3UsOuAVddWBOqmxApHeZqQgHwHS/H+RwokOTxGBito1PNOtEn4/48' . "\n"
+            . 'wd2BpNopOjqmHH58mJbf2WBXFDRBXtdP+ojVJV8Aar3O87xU9uJ3NYDjyfigQU4Y' . "\n"
+            . 'Cxx0DldaPeIQ/6+wpadXUbxDnJAYuUn5Jmsw7NYZIh16Tto3JEMCtaPgzjYXjuPs' . "\n"
+            . 'FxJauGNHkCOqd4sLNXXRnoA+sPZmE1wJU0XpsKSOdkFbAgMBAAE=' . "\n"
+            . '-----END PUBLIC KEY-----' . "\n",
+        ];
+    }
+
+    /**
+     * True when $signature (base64, as shipped next to a release ZIP) is a
+     * valid signature of the file at $zipPath by one of releaseKeys().
+     * RSA with SHA-256, checked with PHP's OpenSSL extension.
+     *
+     * @param string[]|null $keys Public keys to accept (tests); the built-in ones by default.
+     */
+    public static function signatureValid(string $zipPath, string $signature, ?array $keys = null): bool
+    {
+        if (!function_exists('openssl_verify')) {
+            return false;
+        }
+        $sig = base64_decode(preg_replace('/\s+/', '', $signature), true);
+        $data = @file_get_contents($zipPath);
+        if (!is_string($sig) || $sig === '' || !is_string($data) || $data === '') {
+            return false;
+        }
+        foreach ($keys === null ? self::releaseKeys() : $keys as $pem) {
+            try {
+                $key = openssl_pkey_get_public((string) $pem);
+                if ($key !== false && openssl_verify($data, $sig, $key, OPENSSL_ALGO_SHA256) === 1) {
+                    return true;
+                }
+            } catch (\Throwable $e) {
+                // try the next key
+            }
+        }
+        return false;
+    }
+
+    /** Where a release keeps its version, inside the archive and on disk. */
+    const VERSION_FILE = 'modules/servers/swarmz/lib/Api.php';
+
+    /** The module version written in an extracted release tree ('' when it cannot be read). */
+    public static function versionInTree(string $dir): string
+    {
+        return self::versionInSource(@file_get_contents(rtrim($dir, '/') . '/' . self::VERSION_FILE));
+    }
+
+    /** The module version written in the source of Api.php ('' when there is none). */
+    public static function versionInSource($src): string
+    {
+        if (is_string($src) && preg_match('/const\s+VERSION\s*=\s*[\'"]([0-9A-Za-z.\-]+)[\'"]\s*;/', $src, $m)) {
+            return $m[1];
+        }
+        return '';
+    }
 
     /** Per-release file manifest, shipped inside every release (>= 1.15.0). */
     const MANIFEST_REL = 'modules/addons/swarmz/release-manifest.json';
@@ -195,6 +279,13 @@ class Updater
             'ok' => function_exists('curl_init'),
             'detail' => function_exists('curl_init') ? 'curl available' : 'Install/enable the PHP curl extension',
         ];
+        $checks[] = [
+            'label' => 'PHP OpenSSL extension (checks the publisher\'s signature)',
+            'ok' => function_exists('openssl_verify'),
+            'detail' => function_exists('openssl_verify')
+                ? 'OpenSSL available'
+                : 'Install/enable the PHP openssl extension, or update by uploading the release ZIP instead',
+        ];
         $root = self::whmcsRoot();
         $checks[] = [
             'label' => 'WHMCS root resolved',
@@ -263,6 +354,9 @@ class Updater
         if (empty($info['zip_url']) || empty($info['sha256'])) {
             return ['ok' => false, 'error' => 'The release is missing a ZIP asset or its SHA-256 digest; not proceeding.'];
         }
+        if (empty($info['sig_url'])) {
+            return ['ok' => false, 'error' => 'The release carries no publisher signature; not proceeding. Nothing was changed.'];
+        }
         foreach (self::preflight() as $c) {
             if (!$c['ok']) {
                 return ['ok' => false, 'error' => 'Preflight failed — ' . $c['label'] . ': ' . $c['detail']];
@@ -289,6 +383,23 @@ class Updater
             return ['ok' => false, 'error' => 'Checksum mismatch — the downloaded file does not match the published release. Aborted; nothing was changed.'];
         }
 
+        // 2b. Verify the publisher's signature of the ZIP against the public
+        //     key built into this file.
+        $tmpSig = tempnam(sys_get_temp_dir(), 'swz-sig-');
+        $sigDl = $tmpSig === false ? 'cannot create a temp file' : self::download((string) $info['sig_url'], $tmpSig);
+        $sigText = '';
+        if ($sigDl === true && (int) @filesize($tmpSig) <= self::MAX_SIG_BYTES) {
+            $sigText = (string) @file_get_contents($tmpSig);
+        }
+        if ($tmpSig !== false) {
+            @unlink($tmpSig);
+        }
+        if ($sigText === '' || !self::signatureValid($tmpZip, $sigText)) {
+            @unlink($tmpZip);
+            self::log('Updater.SignatureRefused', ['version' => $info['version'] ?? ''], ['download' => $sigDl === true ? 'ok' : $sigDl]);
+            return ['ok' => false, 'error' => 'The release is not signed by the publisher, or its signature does not match the downloaded file. Aborted; nothing was changed.'];
+        }
+
         // 3. Validate EVERY archive path before touching anything.
         $zip = new \ZipArchive();
         if ($zip->open($tmpZip) !== true) {
@@ -303,6 +414,18 @@ class Updater
                 self::log('Updater.BadEntry', [], ['entry' => $name]);
                 return ['ok' => false, 'error' => 'Unexpected path in archive (' . $name . '). Aborted; nothing was changed.'];
             }
+        }
+
+        // 3b. The archive has to hold the version the release announces, and
+        //     a higher one than is installed: an older release, however
+        //     genuine, is never installed over a newer one.
+        $inside = self::versionInSource($zip->getFromName(self::VERSION_FILE));
+        if ($inside === '' || !version_compare($inside, $from, '>')
+            || version_compare($inside, (string) ($info['version'] ?? ''), '!=')) {
+            $zip->close();
+            @unlink($tmpZip);
+            self::log('Updater.VersionRefused', ['announced' => $info['version'] ?? '', 'installed' => $from], ['inside' => $inside]);
+            return ['ok' => false, 'error' => 'The archive does not hold the version the release announces (or not a newer one than is installed). Aborted; nothing was changed.'];
         }
 
         // 4. Back up both live module directories.
@@ -474,6 +597,7 @@ class Updater
         }
         $version = ltrim((string) $rel['tag_name'], 'vV');
         $zipUrl = '';
+        $zipName = '';
         $sha256 = '';
         foreach ((array) ($rel['assets'] ?? []) as $asset) {
             if (!is_array($asset) || substr((string) ($asset['name'] ?? ''), -4) !== '.zip') {
@@ -483,11 +607,21 @@ class Updater
                 continue;
             }
             $zipUrl = (string) ($asset['browser_download_url'] ?? '');
+            $zipName = (string) ($asset['name'] ?? '');
             $digest = (string) ($asset['digest'] ?? '');
             if (strpos($digest, 'sha256:') === 0) {
                 $sha256 = substr($digest, 7);
             }
             break;
+        }
+        // The publisher's signature of that ZIP: the asset "<zip name>.sig".
+        $sigUrl = '';
+        foreach ((array) ($rel['assets'] ?? []) as $asset) {
+            if ($zipName !== '' && is_array($asset) && (string) ($asset['name'] ?? '') === $zipName . '.sig'
+                && (int) ($asset['size'] ?? 0) > 0 && (int) ($asset['size'] ?? 0) <= self::MAX_SIG_BYTES) {
+                $sigUrl = (string) ($asset['browser_download_url'] ?? '');
+                break;
+            }
         }
         $notes = trim((string) ($rel['body'] ?? ''));
         if (function_exists('mb_substr')) {
@@ -500,6 +634,7 @@ class Updater
             'version'    => $version,
             'zip_url'    => $zipUrl,
             'sha256'     => $sha256,
+            'sig_url'    => $sigUrl,
             'notes'      => $notes,
             'checked_at' => time(),
         ];
@@ -979,10 +1114,13 @@ class Updater
     {
         try {
             $value = json_encode($info);
-            $updated = Capsule::table('tbladdonmodules')
-                ->where('module', 'swarmz')->where('setting', self::CACHE_SETTING)
-                ->update(['value' => $value]);
-            if ($updated === 0) {
+            // "Rows changed" is 0 as well when the stored value is the same,
+            // so the row is looked for before one is added.
+            $row = Capsule::table('tbladdonmodules')
+                ->where('module', 'swarmz')->where('setting', self::CACHE_SETTING);
+            if ($row->exists()) {
+                $row->update(['value' => $value]);
+            } else {
                 Capsule::table('tbladdonmodules')->insert([
                     'module' => 'swarmz',
                     'setting' => self::CACHE_SETTING,

@@ -196,7 +196,7 @@ class CycleSync
 
         $hostKey = array_key_exists('apiKey', $ctx)
             ? trim((string) $ctx['apiKey'])
-            : trim((string) Helpers::addonSetting('API Key', ''));
+            : Helpers::addonApiKey();
         $baseUrl = array_key_exists('baseUrl', $ctx)
             ? trim((string) $ctx['baseUrl'])
             : trim((string) Helpers::addonSetting('API Base URL', ''));

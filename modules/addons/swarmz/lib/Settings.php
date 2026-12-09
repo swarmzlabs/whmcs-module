@@ -36,6 +36,8 @@ class Settings
     const EXPRESS_TOS = 'Express ToS URL';
     const EXPRESS_MIN_PASSWORD = 'Express Min Password';
     const EXPRESS_PRODUCTS = 'Express Products';
+    const EXPRESS_SITES = 'Express Sites';
+    const EXPRESS_CEILING = 'Express Hourly Ceiling';
 
     const MAX_LABEL = 40;
     const MAX_TERM = 30;
@@ -274,7 +276,78 @@ class Settings
             }
         }
 
+        // Other websites that carry the box: host names, one per line.
+        if (array_key_exists('sites', $post)) {
+            $kept = [];
+            $bad = [];
+            $typed = is_scalar($post['sites']) ? (string) $post['sites'] : '';
+            foreach (preg_split('/[\s,]+/', $typed) ?: [] as $entry) {
+                if ($entry === '') {
+                    continue;
+                }
+                $host = self::siteHost($entry);
+                if ($host !== '') {
+                    $kept[$host] = $host;
+                } else {
+                    $bad[] = '&ldquo;' . self::esc(self::cut($entry, 60)) . '&rdquo;';
+                }
+            }
+            $kept = array_values($kept);
+            if (count($kept) > 20) {
+                $notes['sites'] = 'Only the first 20 websites were saved.';
+                $kept = array_slice($kept, 0, 20);
+            }
+            $values[self::EXPRESS_SITES] = implode("\n", $kept);
+            if (!empty($bad)) {
+                $bad = array_slice($bad, 0, 5);
+                $notes['sites'] = implode(', ', $bad) . (count($bad) === 1 ? ' is' : ' are')
+                    . ' not a website address and ' . (count($bad) === 1 ? 'was' : 'were')
+                    . ' left out. Type a name like www.example.com, one per line.';
+            }
+        }
+
+        // Sign-ups per hour from all visitors together.
+        if (array_key_exists('hourly', $post)) {
+            $prevCeiling = filter_var($current[self::EXPRESS_CEILING] ?? 60, FILTER_VALIDATE_INT);
+            $prevCeiling = $prevCeiling === false ? 60 : max(1, min(1000, (int) $prevCeiling));
+            $rawCeiling = is_scalar($post['hourly']) ? trim((string) $post['hourly']) : '';
+            $ceiling = filter_var($rawCeiling, FILTER_VALIDATE_INT);
+            if ($rawCeiling === '') {
+                $ceiling = $prevCeiling;
+            } elseif ($ceiling === false) {
+                $ceiling = $prevCeiling;
+                $notes['hourly'] = 'Not saved: &ldquo;' . self::esc(self::cut($rawCeiling, 20)) . '&rdquo; is not a whole number. It stays at ' . $prevCeiling . '.';
+            } elseif ((int) $ceiling < 1) {
+                $notes['hourly'] = 'You typed ' . (int) $ceiling . '. The lowest allowed is 1, so 1 was saved.';
+                $ceiling = 1;
+            } elseif ((int) $ceiling > 1000) {
+                $notes['hourly'] = 'You typed ' . (int) $ceiling . '. The highest allowed is 1000, so 1000 was saved.';
+                $ceiling = 1000;
+            }
+            $values[self::EXPRESS_CEILING] = (string) (int) $ceiling;
+        }
+
         return ['values' => $values, 'notes' => $notes];
+    }
+
+    /**
+     * The host name (with a port when one is given) of a website as typed:
+     * "example.com", "www.example.com:8443" or a full address. '' when it is
+     * not one. Same reading as the provisioning module's Helpers::siteHost().
+     */
+    public static function siteHost(string $entry): string
+    {
+        $entry = strtolower(trim($entry));
+        if ($entry === '') {
+            return '';
+        }
+        $entry = (string) preg_replace('#^[a-z][a-z0-9+.\-]*://#', '', $entry);
+        $entry = (string) preg_replace('#[/?\#].*$#', '', $entry);
+        $entry = rtrim($entry, '.');
+        if (!preg_match('/^(?=.{1,253}(?::\d{1,5})?$)[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+(:\d{1,5})?$/', $entry)) {
+            return '';
+        }
+        return $entry;
     }
 
     private static function pick(string $v, array $allowed, string $default): string

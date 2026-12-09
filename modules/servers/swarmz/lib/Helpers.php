@@ -174,8 +174,7 @@ class Helpers
         // Fallback: the key set once in the Reseller Console addon module, so a
         // host can configure it in ONE place and leave the server Password blank.
         if ($key === '') {
-            $addonKey = self::addonSetting('API Key', '');
-            $key = is_string($addonKey) ? trim($addonKey) : '';
+            $key = self::addonApiKey();
         }
         return $key;
     }
@@ -528,6 +527,363 @@ class Helpers
         }
     }
 
+    // ---------------- Settings kept encrypted + this install's own secret ----------------
+
+    /** Marks a setting value that is stored encrypted. */
+    const SEALED_PREFIX = 'swzenc1:';
+
+    /** Addon setting: a random secret of this install (never shown, never sent anywhere). */
+    const LOCAL_SECRET_SETTING = 'Local Secret';
+
+    /** @var array<string,string> stored value → readable value, for this request */
+    private static $unsealed = [];
+
+    /**
+     * Encrypt $plain with WHMCS's own encryption — the one it uses for a
+     * server's Password field. Answers '' when that cannot be done or the
+     * result does not read back exactly; the caller then keeps what it has.
+     * The value goes through base64 first: WHMCS's API escapes quotes and
+     * ampersands in what it is handed, and base64 has none.
+     */
+    public static function seal(string $plain): string
+    {
+        if ($plain === '' || !function_exists('localAPI')) {
+            return '';
+        }
+        try {
+            $wrapped = base64_encode($plain);
+            $res = localAPI('EncryptPassword', ['password2' => $wrapped]);
+            $enc = is_array($res) && isset($res['password']) && is_string($res['password']) ? trim($res['password']) : '';
+            if ($enc === '' || $enc === $wrapped || $enc === $plain) {
+                return '';
+            }
+            $stored = self::SEALED_PREFIX . $enc;
+            return hash_equals($plain, self::unseal($stored)) ? $stored : '';
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    /**
+     * The readable value of a setting. A value without the marker is
+     * returned as it is; one that cannot be decrypted reads as ''.
+     */
+    public static function unseal(string $stored): string
+    {
+        if (strpos($stored, self::SEALED_PREFIX) !== 0) {
+            return $stored;
+        }
+        if (isset(self::$unsealed[$stored])) {
+            return self::$unsealed[$stored];
+        }
+        $plain = '';
+        if (function_exists('localAPI')) {
+            try {
+                $res = localAPI('DecryptPassword', ['password2' => substr($stored, strlen(self::SEALED_PREFIX))]);
+                if (is_array($res) && isset($res['password']) && is_string($res['password'])) {
+                    $decoded = base64_decode(trim($res['password']), true);
+                    $plain = is_string($decoded) ? $decoded : '';
+                }
+            } catch (\Throwable $e) {
+                $plain = '';
+            }
+        }
+        if ($plain !== '') {
+            self::$unsealed[$stored] = $plain;
+        }
+        return $plain;
+    }
+
+    /**
+     * An addon setting that is kept encrypted in the database (the API key,
+     * the meter cron secret), as readable text. A value still stored as
+     * typed — entered on WHMCS's own Configure page, or saved by an earlier
+     * version — is read as it is; protectStoredSettings() encrypts it.
+     */
+    public static function protectedSetting(string $key): string
+    {
+        $value = trim((string) self::addonSetting($key, ''));
+        if ($value === '') {
+            return '';
+        }
+        return strpos($value, self::SEALED_PREFIX) === 0 ? trim(self::unseal($value)) : $value;
+    }
+
+    /** The addon settings protectStoredSettings() keeps encrypted. */
+    const PROTECTED_SETTINGS = ['API Key', 'Meter Cron Secret'];
+
+    /**
+     * Encrypt, where they are, the protected settings that are still stored
+     * as typed. Called by the Reseller Console addon only (when its console
+     * is opened, when it is upgraded, and once a day): at that moment both
+     * module folders are known to be of a version that reads the encrypted
+     * form. A value is replaced only by one that reads back exactly.
+     */
+    public static function protectStoredSettings(): void
+    {
+        foreach (self::PROTECTED_SETTINGS as $key) {
+            try {
+                $stored = (string) self::addonSetting($key, '');
+                $value = trim($stored);
+                if ($value === '' || strpos($value, self::SEALED_PREFIX) === 0) {
+                    continue;
+                }
+                $sealed = self::seal($value);
+                if ($sealed === '') {
+                    continue;
+                }
+                Capsule::table('tbladdonmodules')
+                    ->where('module', self::ADDON_MODULE)
+                    ->where('setting', $key)
+                    ->where('value', $stored)
+                    ->update(['value' => $sealed]);
+            } catch (\Throwable $e) {
+                // stays as typed; the next call tries again
+            }
+        }
+    }
+
+    /** Save an addon setting encrypted. False when it could not be encrypted or written. */
+    public static function saveProtectedSetting(string $key, string $value): bool
+    {
+        $value = trim($value);
+        $sealed = $value === '' ? '' : self::seal($value);
+        if ($value !== '' && $sealed === '') {
+            return false;
+        }
+        try {
+            $query = Capsule::table('tbladdonmodules')->where('module', self::ADDON_MODULE)->where('setting', $key);
+            if ($query->exists()) {
+                $query->update(['value' => $sealed]);
+            } else {
+                Capsule::table('tbladdonmodules')->insert(['module' => self::ADDON_MODULE, 'setting' => $key, 'value' => $sealed]);
+            }
+            return true;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /** The API key entered in the Reseller Console addon ('' when none). */
+    public static function addonApiKey(): string
+    {
+        return self::protectedSetting('API Key');
+    }
+
+    /**
+     * A random secret of this install, made on first use and kept encrypted.
+     * It signs what this WHMCS hands to a browser (see issueReturnProof())
+     * and never leaves the server. '' when the addon is not active or the
+     * secret cannot be kept; nothing is signed then.
+     */
+    public static function localSecret(): string
+    {
+        $have = self::protectedSetting(self::LOCAL_SECRET_SETTING);
+        if (preg_match('/^[a-f0-9]{64}$/', $have)) {
+            return $have;
+        }
+        if (self::addonSetting('version', null) === null) {
+            return ''; // addon not activated
+        }
+        try {
+            $new = bin2hex(random_bytes(32));
+        } catch (\Throwable $e) {
+            return '';
+        }
+        if (!self::acquireLock('swarmz_local_secret', 5)) {
+            return '';
+        }
+        try {
+            // Another request may have made it while this one waited.
+            $again = self::protectedSetting(self::LOCAL_SECRET_SETTING);
+            if (preg_match('/^[a-f0-9]{64}$/', $again)) {
+                return $again;
+            }
+            return self::saveProtectedSetting(self::LOCAL_SECRET_SETTING, $new) ? $new : '';
+        } finally {
+            self::releaseLock('swarmz_local_secret');
+        }
+    }
+
+    // ---------------- "This browser was signed in here" (upgrade link) ----------------
+    //
+    // The upgrade link (modules/addons/swarmz/upgrade.php) signs a customer
+    // in only on a browser that this WHMCS itself has seen signed in to that
+    // same account: when the customer opens the editor from the client area,
+    // or finishes the on-the-spot sign-up, the browser is given a signed
+    // cookie. Without it the link leads to WHMCS's own login page.
+
+    /** Cookie that carries the proof. Sent only to the addon's own folder. */
+    const RETURN_COOKIE = 'swz_return';
+
+    /** How long a browser stays known, in days. */
+    const RETURN_DAYS = 30;
+
+    /**
+     * A fingerprint of who can sign in to account $clientId and with which
+     * passwords. It changes when a password changes or a user is added or
+     * removed, which ends every proof given out before. '' for a closed
+     * account, or when it cannot be read.
+     */
+    private static function credentialMark(int $clientId): string
+    {
+        if ($clientId <= 0) {
+            return '';
+        }
+        $parts = [];
+        try {
+            $client = Capsule::table('tblclients')->where('id', $clientId)->first(['id', 'status', 'password']);
+            if (!$client || strtolower(trim((string) ($client->status ?? ''))) === 'closed') {
+                return '';
+            }
+            $parts[] = 'c:' . (string) ($client->password ?? '');
+            $schema = Capsule::schema();
+            if ($schema->hasTable('tblusers_clients') && $schema->hasTable('tblusers')) {
+                $users = Capsule::table('tblusers_clients as uc')
+                    ->join('tblusers as u', 'u.id', '=', 'uc.auth_user_id')
+                    ->where('uc.client_id', $clientId)
+                    ->orderBy('u.id')
+                    ->get(['u.id', 'u.password']);
+                foreach ($users as $user) {
+                    $parts[] = 'u' . (int) $user->id . ':' . (string) ($user->password ?? '');
+                }
+            }
+        } catch (\Throwable $e) {
+            return '';
+        }
+        return hash('sha256', implode('|', $parts));
+    }
+
+    private static function returnProofMac(int $clientId, int $expires, string $mark, string $secret): string
+    {
+        return hash_hmac('sha256', 'return-v1|' . $clientId . '|' . $expires . '|' . $mark, $secret);
+    }
+
+    /** Where the cookie applies: [path, secure]. */
+    private static function returnCookieScope(): array
+    {
+        $systemUrl = '';
+        try {
+            $systemUrl = (string) \WHMCS\Config\Setting::getValue('SystemURL');
+        } catch (\Throwable $e) {
+            $systemUrl = isset($GLOBALS['CONFIG']['SystemURL']) ? (string) $GLOBALS['CONFIG']['SystemURL'] : '';
+        }
+        $base = (string) (parse_url($systemUrl, PHP_URL_PATH) ?: '');
+        $path = rtrim($base, '/') . '/modules/addons/swarmz/';
+        if (!preg_match('#^/[A-Za-z0-9_\-./~]*$#', $path)) {
+            $path = '/';
+        }
+        $https = !empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off';
+        return [$path, $https || stripos($systemUrl, 'https://') === 0];
+    }
+
+    /**
+     * Give this browser the proof for account $clientId. Call it only where
+     * the browser has just shown it belongs to the account (a client-area
+     * login, or the password it has just set). Best-effort, never throws.
+     */
+    public static function issueReturnProof(int $clientId): void
+    {
+        try {
+            if ($clientId <= 0 || headers_sent()) {
+                return;
+            }
+            $secret = self::localSecret();
+            $mark = $secret !== '' ? self::credentialMark($clientId) : '';
+            if ($secret === '' || $mark === '') {
+                return;
+            }
+            $life = self::RETURN_DAYS * 86400;
+            $expires = time() + $life;
+            $value = 'v1.' . $clientId . '.' . $expires . '.' . self::returnProofMac($clientId, $expires, $mark, $secret);
+            [$path, $secure] = self::returnCookieScope();
+            header('Set-Cookie: ' . self::RETURN_COOKIE . '=' . $value
+                . '; Expires=' . gmdate('D, d M Y H:i:s', $expires) . ' GMT; Max-Age=' . $life
+                . '; Path=' . $path . '; HttpOnly; SameSite=Lax' . ($secure ? '; Secure' : ''), false);
+        } catch (\Throwable $e) {
+            // no proof; the upgrade link asks for a login instead
+        }
+    }
+
+    /**
+     * Give this browser the proof when the customer signed in to the client
+     * area opens the editor of their own service $serviceId. Nothing is given
+     * to an administrator's browser (also not while it is signed in as a
+     * customer), or for a service of another account.
+     */
+    public static function issueReturnProofForService(int $serviceId): void
+    {
+        try {
+            $clientId = isset($_SESSION['uid']) ? (int) $_SESSION['uid'] : 0;
+            if ($clientId <= 0 || $serviceId <= 0 || !empty($_SESSION['adminid'])) {
+                return;
+            }
+            // An administrator signed in as the customer ("Login as Owner").
+            if (class_exists('\\WHMCS\\Authentication\\CurrentUser')
+                && method_exists('\\WHMCS\\Authentication\\CurrentUser', 'isMasqueradingAdmin')
+                && (new \WHMCS\Authentication\CurrentUser())->isMasqueradingAdmin()) {
+                return;
+            }
+            $service = Capsule::table('tblhosting')->where('id', $serviceId)->first(['userid']);
+            if (!$service || (int) $service->userid !== $clientId) {
+                return;
+            }
+            self::issueReturnProof($clientId);
+        } catch (\Throwable $e) {
+            // best-effort
+        }
+    }
+
+    /**
+     * Take the proof away from this browser: the customer logged out of the
+     * client area here. Best-effort, never throws.
+     */
+    public static function forgetReturnProof(): void
+    {
+        try {
+            // The cookie is sent only to the addon's folder, so this request
+            // does not show whether the browser has one: always take it away.
+            if (headers_sent()) {
+                return;
+            }
+            [$path, $secure] = self::returnCookieScope();
+            header('Set-Cookie: ' . self::RETURN_COOKIE . '=gone'
+                . '; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0'
+                . '; Path=' . $path . '; HttpOnly; SameSite=Lax' . ($secure ? '; Secure' : ''), false);
+        } catch (\Throwable $e) {
+            // best-effort
+        }
+    }
+
+    /**
+     * True when this browser carries a valid, unexpired proof for account
+     * $clientId — one this WHMCS gave out, for that account, with the
+     * passwords and users the account still has. A doubt answers false.
+     */
+    public static function hasReturnProof(int $clientId): bool
+    {
+        try {
+            $raw = isset($_COOKIE[self::RETURN_COOKIE]) && is_string($_COOKIE[self::RETURN_COOKIE])
+                ? $_COOKIE[self::RETURN_COOKIE] : '';
+            if ($clientId <= 0 || !preg_match('/^v1\.(\d{1,10})\.(\d{9,11})\.([a-f0-9]{64})$/', $raw, $m)) {
+                return false;
+            }
+            $expires = (int) $m[2];
+            $now = time();
+            if ((int) $m[1] !== $clientId || $expires < $now || $expires > $now + (self::RETURN_DAYS + 1) * 86400) {
+                return false;
+            }
+            $secret = self::localSecret();
+            $mark = $secret !== '' ? self::credentialMark($clientId) : '';
+            if ($secret === '' || $mark === '') {
+                return false;
+            }
+            return hash_equals(self::returnProofMac($clientId, $expires, $mark, $secret), $m[3]);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
     /** SSO button label shown to clients (host-brandable). */
     public static function editorButtonLabel(): string
     {
@@ -654,6 +1010,61 @@ class Helpers
     {
         $v = trim((string) self::addonSetting('Express ToS URL', ''));
         return preg_match('#^https?://#i', $v) ? $v : '';
+    }
+
+    /**
+     * Websites, besides this WHMCS's own, whose pages may use the
+     * on-the-spot sign-up (Reseller Console → Prompt Box → "Websites that
+     * show the box"): lower-case host names, each optionally with a port.
+     * See ExpressSignup::originAllowed() for the addresses that are always
+     * allowed.
+     *
+     * @return string[]
+     */
+    public static function expressSites(): array
+    {
+        $out = [];
+        foreach (preg_split('/[\s,]+/', (string) self::addonSetting('Express Sites', '')) ?: [] as $entry) {
+            $host = self::siteHost((string) $entry);
+            if ($host !== '') {
+                $out[$host] = $host;
+            }
+        }
+        return array_values($out);
+    }
+
+    /**
+     * The host name (with a port when one is given) of a website as a store
+     * types it: "example.com", "www.example.com:8443" or a full address.
+     * '' when it is not one.
+     */
+    public static function siteHost(string $entry): string
+    {
+        $entry = strtolower(trim($entry));
+        if ($entry === '') {
+            return '';
+        }
+        $entry = preg_replace('#^[a-z][a-z0-9+.\-]*://#', '', $entry);
+        $entry = (string) preg_replace('#[/?\#].*$#', '', (string) $entry);
+        $entry = rtrim($entry, '.');
+        if (!preg_match('/^(?=.{1,253}(?::\d{1,5})?$)[a-z0-9]([a-z0-9\-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]*[a-z0-9])?)+(:\d{1,5})?$/', $entry)) {
+            return '';
+        }
+        return $entry;
+    }
+
+    /**
+     * How many on-the-spot sign-ups this store takes per hour from all
+     * visitors together (Reseller Console → Prompt Box). Default 60, always
+     * between 1 and 1000. Above it, visitors go through the cart.
+     */
+    public static function expressHourlyCeiling(): int
+    {
+        $n = filter_var(self::addonSetting('Express Hourly Ceiling', 60), FILTER_VALIDATE_INT);
+        if ($n === false) {
+            $n = 60;
+        }
+        return max(1, min(1000, (int) $n));
     }
 
     /**
@@ -1101,7 +1512,7 @@ class Helpers
     {
         $key = self::resolveServiceServerKey($serviceId);
         if ($key === '') {
-            $key = trim((string) self::addonSetting('API Key', ''));
+            $key = self::addonApiKey();
         }
         if ($key === '') {
             throw new SwarmzTransportException(
@@ -1153,6 +1564,9 @@ class Helpers
         if ($serviceId <= 0) {
             return;
         }
+        // The browser that opens the editor from the client area is known to
+        // the upgrade link from now on (see issueReturnProof()).
+        self::issueReturnProofForService($serviceId);
         try {
             self::ensureLaunchesSchema();
             Capsule::table(self::LAUNCHES_TABLE)->updateOrInsert(
@@ -1770,7 +2184,7 @@ class Helpers
             // Per-service key (server Password) → fall back to the addon key.
             $key = self::resolveServiceServerKey($serviceId);
             if ($key === '') {
-                $key = trim((string) self::addonSetting('API Key', ''));
+                $key = self::addonApiKey();
             }
             if ($key === '') {
                 self::creditPackLog('CreditPack.NoKey', ['serviceid' => $serviceId], ['note' => 'no API key configured']);

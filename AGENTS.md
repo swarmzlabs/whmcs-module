@@ -56,6 +56,12 @@ checks are fail-closed and none of them may ever be weakened:
   setting, or any other channel. Do not make the repo configurable.
 - **Integrity required.** The downloaded ZIP must match the SHA-256 digest
   GitHub publishes for the release asset. No digest → no update.
+- **Publisher's signature required.** The ZIP must also carry a valid
+  signature by the publisher's release key (`Updater::releaseKeys()` holds
+  the public half). The private key never enters this repository, a CI
+  secret, or GitHub: what GitHub serves must never be enough on its own. No
+  signature, or one that does not verify → no update. The archive must hold
+  the announced version, and a newer one than is installed.
 - **Path allowlist.** Every archive entry must resolve inside the two module
   directories, with no `..`, no absolute paths, no symlinks followed. One bad
   entry aborts the whole update before any file is touched.
@@ -80,7 +86,9 @@ checks are fail-closed and none of them may ever be weakened:
 
 Release discipline the updater depends on: every release is a **full
 overlay** of both module directories (never a partial/delta ZIP), tagged
-`vX.Y.Z`, with exactly one `.zip` asset named `swarmz-whmcs-vX.Y.Z.zip`,
+`vX.Y.Z`, with exactly one `.zip` asset named `swarmz-whmcs-vX.Y.Z.zip`
+and its signature `swarmz-whmcs-vX.Y.Z.zip.sig` (base64, RSA with SHA-256
+over the ZIP's bytes, made with the publisher's release key),
 **built with `scripts/build-release.py`** — the script generates the
 manifest the hand-modification guard depends on, and the manifest is
 committed with the release bump. `Api::VERSION`, the addon config

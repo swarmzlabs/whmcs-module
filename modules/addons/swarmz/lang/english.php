@@ -33,6 +33,8 @@ $_ADDONLANG['choose_new_lede'] = 'Prefer a clean slate?';
 $_ADDONLANG['choose_new'] = 'Start a new workspace';
 $_ADDONLANG['choose_error'] = 'That workspace could not be opened just now. Please try again, or pick another one.';
 $_ADDONLANG['choose_changed'] = 'The prompt on this page has changed. Please check it and click again.';
+$_ADDONLANG['choose_from_link'] = 'This text came with the link that brought you here. Nothing is built until you choose.';
+$_ADDONLANG['choose_discard'] = 'Not yours? Discard it';
 
 // The cart shows the prompt it is carrying (hooks.php).
 $_ADDONLANG['cart_prompt_title'] = 'Your new workspace will start by building this:';

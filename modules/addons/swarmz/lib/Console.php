@@ -71,6 +71,16 @@ class Console
             ? (string) $vars['modulelink']
             : 'addonmodules.php?module=swarmz';
         $this->apiKey = isset($vars['API Key']) ? trim((string) $vars['API Key']) : '';
+        // The key is kept encrypted in the database and WHMCS hands over the
+        // stored value, so it is read through the one reader that decrypts
+        // it. A key still stored as typed is encrypted here, now that both
+        // module folders are known to be of this version.
+        if (PromptBox::serverLibCurrent()) {
+            \WHMCS\Module\Server\Swarmz\Helpers::protectStoredSettings();
+            $this->apiKey = \WHMCS\Module\Server\Swarmz\Helpers::addonApiKey();
+        } elseif (strpos($this->apiKey, 'swzenc1:') === 0) {
+            $this->apiKey = '';
+        }
         $base = isset($vars['API Base URL']) ? trim((string) $vars['API Base URL']) : '';
         $this->baseUrl = $base !== '' ? rtrim($base, '/') : 'https://api.swarmz.net';
         $this->serverLibAvailable = class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Api');
@@ -124,6 +134,16 @@ class Console
         $pages = ['setup', 'overview', 'plans', 'promptbox', 'update', 'creditpacks', 'settings'];
         if (!in_array($action, $pages, true)) {
             $action = '';
+        }
+        // The two module folders have to be of the same version. While they
+        // are not (a partial upload), only the Updates page is offered.
+        if (!PromptBox::serverLibCurrent()) {
+            $mixed = $this->notice('warning',
+                '<strong>The module&rsquo;s two folders are not of the same version.</strong> '
+                . '<code>modules/servers/swarmz/</code> is older than <code>modules/addons/swarmz/</code>. '
+                . 'Install the update below, or upload both folders from the release ZIP again. '
+                . 'Until then the console shows only this page.');
+            return $out . $this->nav('update') . $mixed . $this->renderUpdatePage() . '</div>';
         }
 
         // Home: the set-up checklist until every required step is done,
@@ -1010,13 +1030,22 @@ class Console
                 $outcome = '<span class="swz-badge swz-badge-neutral">In progress</span>';
             } elseif (strpos($step, 'ok') === 0) {
                 $outcome = '<span class="swz-badge swz-badge-ok">Signed up</span>';
+            } elseif ($step === 'site_not_allowed') {
+                $outcome = '<span class="swz-badge swz-badge-neutral">Website not on your list</span>';
+            } elseif ($step === 'hourly_ceiling' || $step === 'checkout_required') {
+                $outcome = '<span class="swz-badge swz-badge-neutral">Sent to the cart</span>';
             } else {
                 $outcome = '<span class="swz-badge swz-badge-bad">Failed</span>';
             }
             $prefix = trim((string) ($r->note ?? ''));
+            $who = $prefix !== '' ? $this->esc($prefix) . '&hellip;' : '&mdash;';
+            if ($step === 'site_not_allowed') {
+                // This row has no visitor: its note is the website's name.
+                $who = $prefix !== '' ? 'from ' . $this->esc($prefix) : '&mdash;';
+            }
             $body .= '<tr>'
                 . '<td class="swz-nowrap">' . $this->esc((string) $r->created_at) . '</td>'
-                . '<td>' . ($prefix !== '' ? $this->esc($prefix) . '&hellip;' : '&mdash;') . '</td>'
+                . '<td>' . $who . '</td>'
                 . '<td>' . ($step !== '' ? '<code>' . $this->esc($step) . '</code>' : '&mdash;') . '</td>'
                 . '<td>' . $outcome . '</td>'
                 . '</tr>';
@@ -1051,7 +1080,9 @@ class Console
                 'tos_url'      => $_POST['swz_express_tos_url'] ?? '',
                 'min_password' => $_POST['swz_express_min_password'] ?? '',
                 'pids'         => isset($_POST['swz_express_pids']) && is_array($_POST['swz_express_pids']) ? $_POST['swz_express_pids'] : [],
-            ], $catalog, $this->savedSettings([Settings::EXPRESS_TOS, Settings::EXPRESS_MIN_PASSWORD]));
+                'sites'        => $_POST['swz_express_sites'] ?? '',
+                'hourly'       => $_POST['swz_express_hourly'] ?? '',
+            ], $catalog, $this->savedSettings([Settings::EXPRESS_TOS, Settings::EXPRESS_MIN_PASSWORD, Settings::EXPRESS_CEILING]));
             foreach ($clean['values'] as $k => $v) {
                 $this->saveAddonSetting($k, $v);
             }
@@ -1064,7 +1095,27 @@ class Console
         $enabled = \WHMCS\Module\Server\Swarmz\Helpers::expressSignupEnabled();
         $tosUrl = \WHMCS\Module\Server\Swarmz\Helpers::expressTosUrl();
         $minPassword = \WHMCS\Module\Server\Swarmz\Helpers::expressMinPassword();
+        $sites = \WHMCS\Module\Server\Swarmz\Helpers::expressSites();
+        $hourly = \WHMCS\Module\Server\Swarmz\Helpers::expressHourlyCeiling();
         $token = $this->adminFormToken();
+
+        // Websites the box was asked for from that are not on the list:
+        // named here so the store can add its own. The names come from what
+        // browsers (or anyone else) sent, so the note says to check them.
+        $refusedNotice = '';
+        if ($enabled) {
+            $refused = [];
+            foreach (PromptBox::recentRefusedSites(1) as $host) {
+                $refused[] = '<strong>' . $this->esc($host) . '</strong>';
+            }
+            if (!empty($refused)) {
+                $one = count($refused) === 1;
+                $refusedNotice = $this->notice('warning', 'In the last day the sign-up was asked for from ' . implode(', ', $refused)
+                    . ', which ' . ($one ? 'is' : 'are') . ' not on your list of websites. Visitors there go through the cart. '
+                    . 'Add ' . ($one ? 'it' : 'one') . ' under &ldquo;Websites that show the box&rdquo; below only if you know the website as your own: '
+                    . 'anyone can make a name appear here.');
+            }
+        }
 
         // One row per product of this module: a free one can be ticked, one
         // with a price always goes through the cart.
@@ -1073,7 +1124,7 @@ class Console
         foreach ($products as $p) {
             $pid = (int) $p['pid'];
             $free = ExpressSignup::isFreeProduct($pid);
-            $checked = $free && ($choice === null || in_array($pid, $choice, true));
+            $checked = $free && ($choice === null ? empty($p['hidden']) : in_array($pid, $choice, true));
             if (!$free) {
                 $note = 'Has a price, a setup fee or paid options, so it always goes through the cart.';
             } elseif (!ExpressSignup::isOrderableProduct($pid)) {
@@ -1090,14 +1141,14 @@ class Console
         if ($planRows === '') {
             $planRows = '<p class="swz-hint">No product uses the Swarmz module yet.</p>';
         } elseif ($choice === null) {
-            $planRows .= '<p class="swz-hint">Nothing saved yet, so every free plan counts as ticked. Save to keep your choice.</p>';
+            $planRows .= '<p class="swz-hint">Nothing saved yet, so every free plan that is not hidden counts as ticked. Save to keep your choice.</p>';
         }
 
         $out = $this->sectionHead('Start free without checkout',
             'For the free plans you tick, a visitor gives only an email address and a password after their prompt, and lands '
             . 'in the editor with it building. WHMCS creates their client account; address and payment details are asked '
             . 'at their first paid order, as usual.', '', 'signup');
-        $out .= $saved;
+        $out .= $saved . $refusedNotice;
         $out .= '<form method="post" class="swz-card swz-form" action="' . $this->esc($this->link(['swarmz_action' => 'promptbox'])) . '#signup">'
             . $token
             . '<input type="hidden" name="swz_express_save" value="1" />'
@@ -1115,14 +1166,26 @@ class Console
                 '<input type="number" name="swz_express_min_password" class="swz-input swz-input-num" value="' . (int) $minPassword . '" min="6" max="64" step="1" />',
                 'From 6 to 64 characters. WHMCS&rsquo;s own password rules do not apply to this form, so this is the one that counts.',
                 $this->fieldNote($notes, 'min_password'))
+            . $this->field('Websites that show the box',
+                '<textarea name="swz_express_sites" class="swz-input" rows="3" placeholder="www.example.com">' . $this->esc(implode("\n", $sites)) . '</textarea>',
+                'One per line. Your WHMCS address and the domain it sits under are always allowed, with or without www. '
+                . 'Pages of any other website cannot use this sign-up: their visitors go through the cart.',
+                $this->fieldNote($notes, 'sites'))
+            . $this->field('Sign-ups per hour, all visitors together',
+                '<input type="number" name="swz_express_hourly" class="swz-input swz-input-num" value="' . (int) $hourly . '" min="1" max="1000" step="1" />',
+                'From 1 to 1000. Above this number, visitors go through the cart until the hour has passed.',
+                $this->fieldNote($notes, 'hourly'))
             . '</div>'
             . '<details class="swz-details"><summary>Before you switch this on</summary><ul>'
             . '<li>Each ticked plan needs a Swarmz plan selected on its Module Settings tab.</li>'
             . '<li>Only free plans that are on sale and in stock skip the cart. Anything else goes to the cart, as with the switch off.</li>'
             . '<li>The free order this makes is accepted at once, so WHMCS&rsquo;s fraud check does not run on it.</li>'
             . '<li>It follows WHMCS&rsquo;s own &ldquo;Allow Client Registration&rdquo; setting: when that is off, this is off too.</li>'
-            . '<li>It allows fewer tries per visitor than the plain box. It has no captcha of its own; if you see automated sign-ups, '
-            . 'put bot protection in front of the page that carries the box.</li>'
+            . '<li>It allows 10 tries per visitor and hour, and the number of sign-ups per hour you set above for everyone together. '
+            . 'It has no captcha of its own; if you see automated sign-ups, put bot protection in front of the page that carries the box.</li>'
+            . '<li>It answers only pages of your own websites (see the list above). A request from any other website is refused.</li>'
+            . '<li>Like WHMCS&rsquo;s own registration page, the form tells a visitor when an email address already has an account here, '
+            . 'and the new customer gets WHMCS&rsquo;s welcome emails at the address they typed. Leave the switch off if you do not want that.</li>'
             . '<li>Visitors already on the page keep what they loaded until they reload it.</li>'
             . '</ul></details>'
             . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary">Save</button></div>'
@@ -1904,7 +1967,7 @@ class Console
             . $confirm
             . '<div class="swz-actions-row"><button type="submit" class="swz-btn swz-btn-primary"' . $btnAttrs . '>Update to '
             . $this->esc((string) $info['version']) . '</button>'
-            . $this->tip('Downloads the release from the module&rsquo;s official page, checks its SHA-256 checksum, '
+            . $this->tip('Downloads the release from the module&rsquo;s official page, checks its SHA-256 checksum and the publisher&rsquo;s signature, '
                 . 'saves a copy of the current files, then installs.')
             . '</div></form>';
 
@@ -3019,6 +3082,14 @@ class Console
      */
     private function saveAddonSetting(string $key, string $value): void
     {
+        // The meter secret is kept encrypted, like the API key. One that is
+        // already encrypted (kept as it was) is written back unchanged.
+        if ($key === Settings::METER_SECRET && $value !== ''
+            && PromptBox::serverLibCurrent()
+            && strpos($value, \WHMCS\Module\Server\Swarmz\Helpers::SEALED_PREFIX) !== 0
+            && \WHMCS\Module\Server\Swarmz\Helpers::saveProtectedSetting($key, $value)) {
+            return;
+        }
         try {
             \WHMCS\Database\Capsule::table('tbladdonmodules')->updateOrInsert(
                 ['module' => 'swarmz', 'setting' => $key],

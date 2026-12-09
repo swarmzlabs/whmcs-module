@@ -93,10 +93,59 @@ if (isset($_GET['a']) && $_GET['a'] === 'go') {
     exit;
 }
 
+// a=enter — where the widget sends a customer who has just signed up on the
+// spot. It marks this browser as known for the new account (the customer set
+// its password a moment ago) and goes on to the editor. The two values in the
+// address are made by this WHMCS (ExpressSignup::entryUrl), valid for two
+// minutes; anything else lands in the client area. No cross-origin headers.
+if (isset($_GET['a']) && $_GET['a'] === 'enter') {
+    $enterTarget = ExpressSignup::openEntry(
+        isset($_GET['t']) && is_string($_GET['t']) ? $_GET['t'] : '',
+        isset($_GET['m']) && is_string($_GET['m']) ? $_GET['m'] : ''
+    );
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Referrer-Policy: no-referrer');
+    header('X-Content-Type-Options: nosniff');
+    header('Location: ' . ($enterTarget !== '' ? $enterTarget : rtrim(PromptBox::systemUrl(), '/') . '/clientarea.php'), true, 302);
+    exit;
+}
+
+// a=seen — the cart or checkout page reports that the block with the prompt
+// is on screen (the script PromptBox::cartNoticeHtml() prints). It carries
+// the code this session was given for that prompt; only then does an order
+// take the prompt along. Same-site POST, no cross-origin headers.
+if (isset($_GET['a']) && $_GET['a'] === 'seen') {
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('X-Content-Type-Options: nosniff');
+    $seenOk = ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+        && PromptBox::confirmSeen(isset($_POST['n']) && is_string($_POST['n']) ? $_POST['n'] : '');
+    http_response_code($seenOk ? 204 : 400);
+    exit;
+}
+
+$action = isset($_GET['a']) ? (string) $_GET['a'] : 'js';
+
+// The on-the-spot sign-up answers only pages of the store's own websites
+// (ExpressSignup::originAllowed): the browser names the page's site in the
+// Origin header, and a request from any other site — or one that names none —
+// is refused before anything is looked up or created.
+$expressOrigin = isset($_SERVER['HTTP_ORIGIN']) && is_string($_SERVER['HTTP_ORIGIN']) ? trim($_SERVER['HTTP_ORIGIN']) : '';
+$expressSiteOk = $action === 'express' && $expressOrigin !== ''
+    && PromptBox::serverLibCurrent()
+    && ExpressSignup::originAllowed($expressOrigin, PromptBox::systemUrl(), \WHMCS\Module\Server\Swarmz\Helpers::expressSites());
+
 // CORS: the widget lives on the HOST'S marketing site (different origin from
-// WHMCS). The actions below neither read cookies nor return anything private,
-// so a wildcard is appropriate here.
-header('Access-Control-Allow-Origin: *');
+// WHMCS). The script and the two "store a prompt" actions neither read
+// cookies nor return anything private, so any page may read them. A sign-up
+// answer is readable by the allowed site that asked, and by no other; a
+// refusal carries nothing and may be read by anyone, so the widget on a site
+// that is not listed can send its visitor to the cart.
+if ($action === 'express' && $expressSiteOk) {
+    header('Access-Control-Allow-Origin: ' . $expressOrigin);
+    header('Vary: Origin');
+} else {
+    header('Access-Control-Allow-Origin: *');
+}
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type');
 header('X-Content-Type-Options: nosniff');
@@ -105,8 +154,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
     http_response_code(204);
     exit;
 }
-
-$action = isset($_GET['a']) ? (string) $_GET['a'] : 'js';
 
 // a=intent (cart) and a=login (returning customer) share everything but the
 // redirect they answer with: same body shape {prompt, pid}, same validation,
@@ -148,6 +195,15 @@ if ($action === 'express') {
     if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
         http_response_code(405);
         echo json_encode(['ok' => false, 'error' => 'method_not_allowed']);
+        exit;
+    }
+    if (!$expressSiteOk) {
+        $refusedSite = ExpressSignup::siteOf($expressOrigin);
+        if ($refusedSite !== null) {
+            PromptBox::noteRefusedSite($refusedSite[1]);
+        }
+        http_response_code(ExpressSignup::HTTP_STATUS['site_not_allowed']);
+        echo json_encode(['ok' => false, 'error' => 'site_not_allowed']);
         exit;
     }
     // Give the AddClient → AddOrder → AcceptOrder → platform-sso chain room to
@@ -202,6 +258,26 @@ $expressEnabled = class_exists('\\WHMCS\\Module\\Server\\Swarmz\\Helpers')
     && \WHMCS\Module\Server\Swarmz\Helpers::expressSignupEnabled();
 // WHMCS's own "Allow Client Registration" switch applies to this flow too.
 $expressEnabled = $expressEnabled && ExpressSignup::clientRegistrationAllowed();
+// A page of a website that is not on the store's list gets the box without
+// the sign-up step (its visitors go through the cart), and the console names
+// that website so the store can add it. The page is known from the address
+// the browser says it loads this script for; without one the box is served
+// as usual and the sign-up endpoint itself decides.
+if ($expressEnabled && !PromptBox::serverLibCurrent()) {
+    // The two module folders are not of the same version: no sign-up step.
+    $expressEnabled = false;
+}
+if ($expressEnabled && isset($_SERVER['HTTP_REFERER']) && is_string($_SERVER['HTTP_REFERER'])) {
+    $embedSite = ExpressSignup::siteOf($_SERVER['HTTP_REFERER']);
+    if ($embedSite !== null) {
+        $embedOrigin = $embedSite[0] . '://' . $embedSite[1]
+            . ($embedSite[2] === ($embedSite[0] === 'https' ? 443 : 80) ? '' : ':' . $embedSite[2]);
+        if (!ExpressSignup::originAllowed($embedOrigin, PromptBox::systemUrl(), \WHMCS\Module\Server\Swarmz\Helpers::expressSites())) {
+            $expressEnabled = false;
+            PromptBox::noteRefusedSite($embedSite[1]);
+        }
+    }
+}
 $expressJson = $expressEnabled ? 'true' : 'false';
 // The products the on-the-spot signup can complete (free ones). Any other
 // plan goes straight to the cart; the endpoint enforces the same rule.
@@ -734,7 +810,7 @@ echo <<<JS
             else if (res.error === "invalid_email") mErrText("That email doesn't look right \\u2014 please check it.");
             else if (res.error === "weak_password") mErrText("Please use a password of at least " + MIN_PASSWORD + " characters.");
             else if (res.error === "tos_required") mErrText("Please agree to the terms to continue.");
-            else if (res.error === "checkout_required") { closeModal(); submitClassic(); }
+            else if (res.error === "checkout_required" || res.error === "site_not_allowed") { closeModal(); submitClassic(); }
             else if (res.error === "network_error") mErrLink("Couldn't reach the sign-up service \\u2014 try again, or", "checkout instead", "#", function () { closeModal(); submitClassic(); });
             else mErrLink("Something went wrong \\u2014 try again, or", "checkout instead", "#", function () { closeModal(); submitClassic(); });
           });
